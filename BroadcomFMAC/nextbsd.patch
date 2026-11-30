@@ -1,0 +1,117 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -13,6 +13,8 @@
+  * SDIO (sdiob bus). Only the matching one probes at runtime.
+  */
+ 
++#include "opt_platform.h"
++
+ #include <sys/param.h>
+ #include <sys/bus.h>
+ #include <sys/firmware.h>
+@@ -25,6 +27,10 @@
+ #include <dev/sdio/sdio_subr.h>
+ #include <dev/sdio/sdiob.h>
+ 
++#ifdef FDT
++#include <dev/ofw/ofw_bus_subr.h>
++#endif
++
+ #include "brcmfmac.h"
+ 
+ /* ----------------------------------------------------------------
+@@ -93,9 +99,15 @@
+ 
+ #define SDIO_VENDOR_BROADCOM 0x02D0
+ #define SDIO_DEVICE_BCM43455 0xA9A6
++/*
++ * NextBSD: the Pi 5 / 500+ module reports Broadcom's own id for the chip
++ * (CIS vendor 0x02d0, device 0x4345), not the 0xa9a6 seen on a Pi 4.
++ */
++#define SDIO_DEVICE_BCM4345 0x4345
+ 
+ static const struct brcmf_dev_id brcmf_sdio_devid_table[] = {
+ 	{ SDIO_VENDOR_BROADCOM, SDIO_DEVICE_BCM43455, "Broadcom BCM43455 WiFi (SDIO)" },
++	{ SDIO_VENDOR_BROADCOM, SDIO_DEVICE_BCM4345, "Broadcom BCM43455 WiFi (SDIO)" },
+ 	{ 0, 0, NULL }
+ };
+ 
+@@ -216,6 +228,22 @@
+ 
+ DRIVER_MODULE(if_brcmfmac, sdiob, brcmf_sdio_driver, NULL, NULL);
+ MODULE_DEPEND(if_brcmfmac, sdiob, 1, 1, 1);
++
++#ifdef FDT
++/*
++ * NextBSD: autoload metadata (E21 D12). An SDIO function has no ids the
++ * kernel's IOKit matcher knows, so the kext is matched through the device
++ * tree instead: sdiob(4) gives function 1 its node (mmc@1100000/wifi@1 on a
++ * Pi 5, "brcm,bcm4329-fmac", the compatible every brcmfmac SDIO chip's node
++ * starts with), and this table becomes the kext's IONameMatch personality.
++ * Probing still goes by the SDIO vendor/device table above. Not upstream.
++ */
++static struct ofw_compat_data brcmf_sdio_compat[] = {
++	{ "brcm,bcm4329-fmac",	1 },
++	{ NULL,			0 }
++};
++SIMPLEBUS_PNP_INFO(brcmf_sdio_compat);
++#endif
+ 
+ static int
+ brcmf_sdio_bus_start(struct brcmf_softc *sc)
+--- a/src/cfg.c
++++ b/src/cfg.c
+@@ -8,6 +8,8 @@
+ 
+ /* net80211 interface: VAP management, attach/detach, link events */
+ 
++#include "opt_platform.h"
++
+ #include <sys/param.h>
+ #include <sys/systm.h>
+ #include <sys/bus.h>
+@@ -26,6 +28,11 @@
+ #include <net/if_media.h>
+ #include <net/if_var.h>
+ #include <net80211/ieee80211_var.h>
++
++#ifdef FDT
++#include <dev/ofw/ofw_bus.h>
++#include <dev/ofw/openfirm.h>
++#endif
+ 
+ #include "cfg.h"
+ 
+@@ -459,7 +466,32 @@
+ brcmf_get_macaddr(struct brcmf_softc *sc)
+ {
+ 	int error;
++
++#ifdef FDT
++	/*
++	 * NextBSD: the device tree's local-mac-address wins over the nvram's,
++	 * as in Linux (brcmf_of_probe). The Raspberry Pi nvram carries one
++	 * macaddr for every board; the firmware writes the board's own address
++	 * into the wifi node, which sdiob(4) gives this function. Not upstream.
++	 */
++	{
++		static const uint8_t zero[ETHER_ADDR_LEN];
++		uint8_t mac[ETHER_ADDR_LEN];
++		phandle_t node;
+ 
++		node = ofw_bus_get_node(sc->dev);
++		if (node > 0 && OF_getprop(node, "local-mac-address", mac,
++		    sizeof(mac)) == sizeof(mac) && memcmp(mac, zero,
++		    sizeof(mac)) != 0 && (mac[0] & 1) == 0) {
++			error = brcmf_fil_iovar_data_set(sc, "cur_etheraddr",
++			    mac, sizeof(mac));
++			if (error != 0)
++				device_printf(sc->dev,
++				    "cannot set local-mac-address: %d\n", error);
++		}
++	}
++#endif
++
+ 	error = brcmf_fil_iovar_data_get(sc, "cur_etheraddr", sc->macaddr,
+ 	    ETHER_ADDR_LEN);
+ 	if (error != 0) {

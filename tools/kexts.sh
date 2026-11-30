@@ -23,6 +23,13 @@
 #   KEXT_PERSONALITIES  optional: "<generator in tools/> <path in the source
 #                       tree>", a hand-written generator used instead of the
 #                       module's own PNP metadata
+#   KEXT_FIRMWARE_PINNED optional: firmware from somewhere other than
+#                       linux-firmware, one "<name>|<url>|<sha256>" entry per
+#                       file, space-separated. <url> must name an immutable
+#                       revision (a commit, not a branch) and the download must
+#                       match <sha256>, or the build fails. <name> is where it
+#                       lands under Contents/Resources/firmware and may carry a
+#                       subdirectory (brcm/BCM4345C0.hcd)
 #   KEXT_REQUIRED       optional: OSBundleRequired, for a kext that must be
 #                       loaded before root is mounted (Root, Local-Root, ...).
 #                       Empty for every kext today; a ZFS-root kext would set
@@ -69,10 +76,20 @@ ROOT=$(dirname "$HERE")
 
 die() { echo "ERROR: $*" >&2; exit 1; }
 
+# sha256 <file>: its SHA-256 in hex (Linux CI or a BSD host).
+sha256() {
+	if command -v sha256sum >/dev/null 2>&1; then
+		sha256sum "$1" | cut -d' ' -f1
+	else
+		command sha256 -q "$1"
+	fi
+}
+
 # load <dir>: read <dir>/kext.env into KEXT_* and check it.
 load() {
 	KEXT_NAME= KEXT_ID= KEXT_ARCHES= KEXT_MODULE= KEXT_KO= KEXT_CATEGORY=
 	KEXT_MATCH=none KEXT_PERSONALITIES= KEXT_FIRMWARE= KEXT_REQUIRED=
+	KEXT_FIRMWARE_PINNED=
 	. "$1/kext.env"
 	for _v in KEXT_NAME KEXT_ID KEXT_ARCHES KEXT_MODULE KEXT_KO; do
 		eval "_x=\${$_v}"
@@ -230,6 +247,23 @@ wrap)
 				done
 			done
 			set +f
+		fi
+		if [ -n "$KEXT_FIRMWARE_PINNED" ]; then
+			fw="$lf/fw-$KEXT_NAME"
+			for e in $KEXT_FIRMWARE_PINNED; do
+				name=${e%%|*}; rest=${e#*|}
+				url=${rest%%|*}; sum=${rest#*|}
+				[ -n "$name" ] && [ -n "$url" ] && [ -n "$sum" ] && [ "$sum" != "$rest" ] ||
+				    die "$KEXT_NAME: bad KEXT_FIRMWARE_PINNED entry $e"
+				mkdir -p "$(dirname "$fw/$name")"
+				curl -fsSL --retry 3 -o "$fw/$name" "$url" ||
+				    die "$KEXT_NAME: cannot fetch $url"
+				got=$(sha256 "$fw/$name")
+				[ "$got" = "$sum" ] ||
+				    die "$KEXT_NAME: $name is $got, expected $sum ($url)"
+			done
+		fi
+		if [ -n "$KEXT_FIRMWARE$KEXT_FIRMWARE_PINNED" ]; then
 			echo "$KEXT_NAME: firmware $(du -sk "$fw" | cut -f1) KB" >&2
 			set -- "$@" -f "$fw"
 		fi

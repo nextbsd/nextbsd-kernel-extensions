@@ -12,7 +12,7 @@ into the kernel. Plan: [E21](https://github.com/nextbsd/nextbsd-userland/wiki/E2
 
 ## What is here
 
-126 kexts (91 on amd64, 102 on arm64), one directory each, named after the kext (`IntelEM/`,
+127 kexts (91 on amd64, 103 on arm64), one directory each, named after the kext (`IntelEM/`,
 `RealtekRE/`, `Wlan/`, `AutoFS/`, …). Which modules are converted, and what each kext is called, is
 decided by data, not by the workflow:
 
@@ -41,6 +41,12 @@ directories are what gets edited. To add a kext, add a directory (or flip its ro
   `Wlan` carries NextBSD's net80211 changes in `Wlan/src/` (patches applied to a copy at build
   time): each radio is published in the IORegistry as an `IO80211Controller` entry, which
   wland matches (nextbsd-userland#502).
+- **`BroadcomFMAC` is a vendored native driver** (`BroadcomFMAC/VENDOR.md`): brcmfmac from
+  narqo/freebsd-brcmfmac for the Raspberry Pi 5 / 500+ BCM43455 on SDIO (arm64 only). It attaches to
+  sdiob(4) and autoloads through the device-tree node sdiob gives SDIO function 1 (`wifi@1`,
+  `brcm,bcm4329-fmac`). Its firmware (`brcmfmac43455-sdio.bin`, `.clm_blob`, `.txt`) and the Bluetooth
+  core's `brcm/BCM4345C0.hcd` are Raspberry Pi's, pinned by commit and SHA-256 with
+  `KEXT_FIRMWARE_PINNED` (nextbsd/nextbsd#764).
 - **Bluetooth: `NgUbt` is a hardware kext** that autoloads through its USB personalities. It
   carries NextBSD's ng_ubt changes in `NgUbt/src/`, in the same layout as `Wlan`: each controller
   is published in the IORegistry as an `IOBluetoothHostController` entry under its `ubtN` node,
