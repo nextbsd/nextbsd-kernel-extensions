@@ -395,9 +395,29 @@ brcmf_escan_result(struct brcmf_softc *sc, void *data, uint32_t datalen)
 		if (noise == 0)
 			noise = -95;
 
-		ie_off = brcmf_find_ie_offset(sc, bi, raw, bi_len, &ie_quality);
-		ie_data = (ie_off > 0 && ie_off < bi_len) ? raw + ie_off : NULL;
-		ie_len = (ie_data != NULL) ? bi_len - ie_off : 0;
+		/*
+		 * NextBSD: the firmware's own ie_offset/ie_length, as Linux
+		 * uses them (brcmf_inform_single_bss), whenever they describe
+		 * a range inside this entry. The search below cut the IE chain
+		 * of some BSSes short, which left their RSN element unreadable
+		 * ("[WPA2-?]" in wpa_supplicant, so it never tried to join).
+		 * Not upstream.
+		 */
+		if (le16toh(bi->ie_offset) >= sizeof(*bi) &&
+		    le32toh(bi->ie_length) > 0 &&
+		    (uint64_t)le16toh(bi->ie_offset) +
+		    le32toh(bi->ie_length) <= bi_len) {
+			ie_off = le16toh(bi->ie_offset);
+			ie_len = le32toh(bi->ie_length);
+			ie_quality = 3;
+			ie_data = raw + ie_off;
+		} else {
+			ie_off = brcmf_find_ie_offset(sc, bi, raw, bi_len,
+			    &ie_quality);
+			ie_data = (ie_off > 0 && ie_off < bi_len) ?
+			    raw + ie_off : NULL;
+			ie_len = (ie_data != NULL) ? bi_len - ie_off : 0;
+		}
 
 		protected = (le16toh(bi->capability) &
 				IEEE80211_CAPINFO_PRIVACY) != 0;

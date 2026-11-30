@@ -9,7 +9,7 @@
 - **License:** ISC, in `src/LICENSE` and in each source file's header.
 - **Files:** `src/*.c`, `src/*.h`, `src/LICENSE` and `src/Makefile.upstream`
   are upstream at `9adbe77`. `nextbsd.patch` records the NextBSD changes, all in
-  `src/main.c` and `src/cfg.c`:
+  `src/main.c`, `src/cfg.c` and `src/scan.c`:
   - A device-tree `MODULE_PNP_INFO` for `brcm,bcm4329-fmac`. sdiob(4) gives SDIO
     function 1 its device-tree node (nextbsd-kernel), so the kext gets an
     `IONameMatch` personality and autoloads when the card is found (E21 D12).
@@ -17,6 +17,11 @@
     device 0x4345; upstream lists only the 0xa9a6 seen on a Pi 4.
   - The MAC address comes from the device tree's `local-mac-address`, as in
     Linux. The Raspberry Pi nvram has one `macaddr` for every board.
+  - Scan results take their information elements from the firmware's own
+    `ie_offset`/`ie_length`, as Linux does, and fall back to upstream's search
+    only when those are out of range. The search cut some access points' IE
+    chains short, which left their RSN element unreadable: wpa_supplicant
+    showed `[WPA2-?]` and never tried to join them.
 - **Why this and not base brcmfmac:** base brcmfmac (`sys/contrib/dev/broadcom/brcm80211`)
   is the LinuxKPI port. Its SDIO half is switched off because LinuxKPI has no
   SDIO layer (`linux/mmc/sdio_func.h` and friends do not exist in releng/15.1).
