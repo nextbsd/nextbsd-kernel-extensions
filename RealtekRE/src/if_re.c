@@ -131,13 +131,8 @@ __FBSDID("$FreeBSD: src/sys/dev/re/if_re.c,v " RE_VERSION __DATE__ " " __TIME__ 
 	CSR_WRITE_1(sc, RE_EECMD,			\
 		CSR_READ_1(sc, RE_EECMD) & ~x)
 
-struct bus_dma_tag {
-        struct bus_dma_tag_common common;
-        int                     map_count;
-        int                     bounce_flags;
-        bus_dma_segment_t       *segments;
-        struct bounce_zone      *bounce_zone;
-};
+#define RE_RX_LIST_SIZE	(sizeof(union RxDesc) * (RE_RX_BUF_NUM + 1))
+#define RE_TX_LIST_SIZE	(sizeof(union TxDesc) * (RE_TX_BUF_NUM + 1))
 
 /*
  * Various supported device vendors/types and their names.
@@ -245,7 +240,7 @@ static __inline void re_fixup_rx		__P((struct mbuf *));
 #endif
 static void re_txeof				__P((struct re_softc *, u_int32_t));
 
-//static int re_rxeof				__P((struct re_softc *));
+static int re_rxeof				__P((struct re_softc *));
 
 #if OS_VER < VERSION(7,0)
 static void re_intr				__P((void *));
@@ -265,12 +260,14 @@ static void re_setmulti			__P((struct re_softc *));
 static int  re_ioctl			__P((struct ifnet *, u_long, caddr_t));
 static u_int8_t re_link_ok	__P((struct re_softc *));
 static void re_stop_txrx	__P((struct re_softc *));
+static void re_quiesce_dma_8125	__P((struct re_softc *));
 static void re_link_on_patch	__P((struct re_softc *));
 static void re_link_down_patch	__P((struct re_softc *));
 static void re_init_timer	__P((struct re_softc *));
 static void re_stop_timer	__P((struct re_softc *));
 static void re_drain_timer	__P((struct re_softc *));
 static void re_start_timer	__P((struct re_softc *));
+static void re_tx_watchdog	__P((struct re_softc *));
 static void re_tick				__P((void *));
 #if OS_VER < VERSION(7,0)
 static void re_watchdog				__P((struct ifnet *));
@@ -5916,6 +5913,11 @@ static void re_hw_d3_para(struct re_softc *sc)
 
         re_set_enable_l1off(sc, 0);
 
+        /* Reopen the RX path gated by re_quiesce_dma_8125(), for WOL. */
+        if (sc->HwSuppIsrVer > 0)
+                CSR_WRITE_4(sc, RE_MISC,
+                            CSR_READ_4(sc, RE_MISC) & ~RE_MISC_RXDV_GATE);
+
         re_set_reg_oobs_en_sel(sc, false);
 
         re_set_radm_fifo_prot(sc, true);
@@ -6105,10 +6107,10 @@ re_sysctl_driver_variable(SYSCTL_HANDLER_ARGS)
                 printf("HwSuppMacMcuVer\t%d\n", sc->HwSuppMacMcuVer);
                 printf("MacMcuPageSize\t%d\n", sc->MacMcuPageSize);
                 for (int i = 0; i < RL_RX_QUEUE_NUM; i++)
-                        printf("rx_desc_tag maxsize%d\t%zd\n", i, sc->re_desc.rx_desc_tag[i]->common.maxsize);
+                        printf("rx_desc_tag maxsize%d\t%zd\n", i, RE_RX_LIST_SIZE);
                 for (int i = 0; i < RL_TX_QUEUE_NUM; i++)
-                        printf("tx_desc_tag maxsize%d\t%zd\n", i, sc->re_desc.tx_desc_tag[i]->common.maxsize);
-                printf("re_tally maxsize\t%zd\n", sc->re_tally.re_stag->common.maxsize);
+                        printf("tx_desc_tag maxsize%d\t%zd\n", i, RE_TX_LIST_SIZE);
+                printf("re_tally maxsize\t%zd\n", sizeof(struct re_stats));
                 printf("random_mac\t%d\n", sc->random_mac);
                 printf("org_mac_addr\t%6D\n", sc->org_mac_addr, ":");
 #if OS_VER < VERSION(6,0)
@@ -6607,7 +6609,7 @@ re_sysctl_dump_rx_desc(SYSCTL_HANDLER_ARGS)
                 for (int i = 0; i < RL_RX_QUEUE_NUM; i++) {
                         printf("%s rx desc(%d):%d\n", device_get_nameunit(sc->dev),
                                i, RE_RX_BUF_NUM);
-                        rx_list_size = sc->re_desc.rx_desc_tag[i]->common.maxsize;
+                        rx_list_size = RE_RX_LIST_SIZE;
                         re_dump_desc((void*)sc->re_desc.rx_desc[i], rx_list_size);
                 }
 
@@ -6636,7 +6638,7 @@ re_sysctl_dump_tx_desc(SYSCTL_HANDLER_ARGS)
                 for (int i = 0; i < RL_TX_QUEUE_NUM; i++) {
                         printf("%s tx desc(%d):%d\n", device_get_nameunit(sc->dev),
                                i, RE_TX_BUF_NUM);
-                        tx_list_size = sc->re_desc.tx_desc_tag[i]->common.maxsize;
+                        tx_list_size = RE_TX_LIST_SIZE;
                         re_dump_desc((void*)sc->re_desc.tx_desc[i], tx_list_size);
                 }
 
@@ -7146,7 +7148,7 @@ static int re_attach(device_t dev)
         if (error)
                 goto fail;
 
-        rx_list_size = sizeof(union RxDesc) * (RE_RX_BUF_NUM + 1);
+        rx_list_size = RE_RX_LIST_SIZE;
         for (int i = 0; i < RL_RX_QUEUE_NUM; i++) {
                 error = bus_dma_tag_create(
                                 sc->re_parent_tag,
@@ -7175,7 +7177,7 @@ static int re_attach(device_t dev)
                 }
         }
 
-        tx_list_size = sizeof(union TxDesc) * (RE_TX_BUF_NUM + 1);
+        tx_list_size = RE_TX_LIST_SIZE;
         for (int i=0; i<RL_TX_QUEUE_NUM; i++) {
                 error = bus_dma_tag_create(
                                 sc->re_parent_tag,
@@ -9322,6 +9324,64 @@ static void re_disable_imr_8125(struct re_softc *sc)
                 CSR_WRITE_4(sc, RE_IMR0_8125, 0x00000000);
 }
 
+static bool re_tx_intr_recheck(struct re_softc *sc, struct ifnet *ifp)
+{
+        u_int32_t status, tx_intr;
+        bool rx_intr;
+        int rx_done;
+
+        rx_intr = false;
+        rx_done = 0;
+        switch (sc->HwSuppIsrVer) {
+        case 0:
+        case 1:
+                tx_intr = RE_ISR_TX_OK | RE_ISR_TX_ERR | RE_ISR_TDU;
+                break;
+        case 2:
+                tx_intr = RE_8125B_ISR_TXQ0_OK;
+                break;
+        case 3:
+                /* These revisions combine RX and TX completion status. */
+                tx_intr = RE_8126_ISR_TRXQ0_OK;
+                rx_intr = true;
+                break;
+        case 4:
+                tx_intr = RE_8125BP_ISR_TRXQ0_OK;
+                rx_intr = true;
+                break;
+        case 5:
+                tx_intr = RE_8125D_ISR_TXQ0_OK;
+                break;
+        case 6:
+                tx_intr = RE_8127_ISR_TXQ0_OK;
+                break;
+        case 7:
+                tx_intr = RE_8125CP_ISR_TXQ0_OK;
+                break;
+        default:
+                return (false);
+        }
+
+        if (sc->HwSuppIsrVer == 0)
+                status = CSR_READ_2(sc, RE_ISR);
+        else
+                status = re_get_isr_8125(sc);
+        if ((status & tx_intr) == 0)
+                return (false);
+
+        if (sc->HwSuppIsrVer == 0)
+                CSR_WRITE_2(sc, RE_ISR, status & tx_intr);
+        else
+                re_set_isr_8125(sc, status & tx_intr);
+        if (rx_intr)
+                rx_done = re_rxeof(sc);
+        re_txeof(sc, default_tx_qid);
+        if (!IFQ_DRV_IS_EMPTY(&ifp->if_snd))
+                re_start_locked(ifp, default_tx_qid);
+
+        return (rx_done >= RE_RX_BUDGET);
+}
+
 static void re_hw_common_8125(struct re_softc *sc)
 {
         u_int16_t		data16;
@@ -9617,7 +9677,12 @@ static void re_hw_start_unlock_8125(struct re_softc *sc)
 
         if (sc->re_tx_cstag) {
                 ifp->if_capenable |= IFCAP_TXCSUM;
-                ifp->if_hwassist |= RE_CSUM_FEATURES;
+                ifp->if_hwassist |= RE_CSUM_FEATURES_IPV4;
+                /* IPv6 only while it's enabled (ifconfig txcsum6) */
+                if ((ifp->if_capenable & IFCAP_TXCSUM_IPV6) != 0)
+                        ifp->if_hwassist |= RE_CSUM_FEATURES_IPV6;
+                else
+                        ifp->if_hwassist &= ~RE_CSUM_FEATURES_IPV6;
         }
         if (sc->re_rx_cstag) {
                 ifp->if_capenable |= IFCAP_RXCSUM;
@@ -9645,6 +9710,9 @@ static void re_hw_start_unlock_8125(struct re_softc *sc)
          * Program the multicast filter, if necessary.
          */
         re_set_rx_packet_filter(sc);
+
+        /* Reopen the RX datapath gated by re_quiesce_dma_8125(). */
+        CSR_WRITE_4(sc, RE_MISC, CSR_READ_4(sc, RE_MISC) & ~RE_MISC_RXDV_GATE);
 
         /* Enable transmit and receive.*/
         CSR_WRITE_1(sc, RE_COMMAND, RE_CMD_TX_ENB | RE_CMD_RX_ENB);
@@ -10028,6 +10096,49 @@ re_clrwol(struct re_softc *sc)
         re_disable_cfg9346_write(sc);
 }
 
+static void re_quiesce_dma_8125(struct re_softc *sc)
+{
+        int i;
+        bool stop_req;
+
+        /*
+         * Gate RX data so it cannot be written to host memory while
+         * shutting down. RTL8125A (MACFG_80/81) uses the FIFO-empty
+         * indication directly; RTL8125B and later also require STOPREQ
+         * and the interrupt-mitigation idle indication before reset.
+         */
+        CSR_WRITE_4(sc, RE_MISC, CSR_READ_4(sc, RE_MISC) | RE_MISC_RXDV_GATE);
+        DELAY(2000);
+
+        stop_req = (sc->re_type != MACFG_80 && sc->re_type != MACFG_81);
+        if (stop_req)
+                CSR_WRITE_1(sc, RE_COMMAND,
+                            CSR_READ_1(sc, RE_COMMAND) | RE_CMD_STOP_REQ);
+
+        for (i = RE_TIMEOUT; i > 0; i--) {
+                if ((CSR_READ_1(sc, RE_MCU_CMD) &
+                     (RE_TXFIFO_EMPTY | RE_RXFIFO_EMPTY)) ==
+                    (RE_TXFIFO_EMPTY | RE_RXFIFO_EMPTY))
+                        break;
+                DELAY(100);
+        }
+        if (i == 0)
+                device_printf(sc->dev, "TX/RX FIFO drain timed out!\n");
+
+        if (stop_req) {
+                for (i = RE_TIMEOUT; i > 0; i--) {
+                        if ((CSR_READ_2(sc, RE_IntrMitigate) &
+                             (BIT_0 | BIT_1 | BIT_8)) ==
+                            (BIT_0 | BIT_1 | BIT_8))
+                                break;
+                        DELAY(100);
+                }
+                if (i == 0)
+                        device_printf(sc->dev,
+                                      "TX/RX interrupt drain timed out!\n");
+        }
+}
+
 static void re_stop_txrx(struct re_softc *sc)
 {
         /*	RE_LOCK_ASSERT(sc);*/
@@ -10059,6 +10170,7 @@ static void re_stop_txrx(struct re_softc *sc)
         case MACFG_101:
                 re_disable_imr_8125(sc);
                 re_set_isr_8125(sc, 0xffffffff);
+                re_quiesce_dma_8125(sc);
                 break;
         default:
                 CSR_WRITE_2(sc, RE_IMR, 0x0000);
@@ -10087,6 +10199,7 @@ static void re_stop(struct re_softc *sc)  	/* Stop Driver */
 #endif
 
         re_stop_timer(sc);
+        sc->re_tx_watchdog = 0;
 
         re_stop_txrx(sc);
 
@@ -10206,60 +10319,66 @@ re_tso_quirk(struct mbuf *mb)
         }
 }
 
+/*
+ * The offset of the TCP or UDP header from the start of the frame, or 0
+ * when it can't be found. NextBSD: read the headers with m_copydata(), so
+ * an Ethernet header in its own mbuf (as ether_output() prepends it) still
+ * works, and step over IPv6 extension headers. Before, either case gave 0,
+ * the descriptor asked the chip to checksum IPv6 at offset 0, and the
+ * RTL8125 stopped fetching TX descriptors (TDU) for good.
+ */
 static int
 re_get_l4hdr_offset(struct mbuf *mb)
 {
-        struct ether_vlan_header *eh;
-        //struct tcphdr *th;
-        struct ip *ip;
-        int ip_hlen;
-        struct ip6_hdr *ip6;
+        struct ether_vlan_header eh;
+        struct ip ip;
+        struct ip6_hdr ip6;
+        struct ip6_ext ext;
         uint16_t eth_type;
-        int eth_hdr_len;
+        int off, nxt, n;
 
-        eh = mtod(mb, struct ether_vlan_header *);
-        if (mb->m_len < ETHER_HDR_LEN)
+        if (mb->m_pkthdr.len < ETHER_HDR_LEN)
                 return (0);
-        if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
-                eth_type = ntohs(eh->evl_proto);
-                eth_hdr_len = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+        m_copydata(mb, 0, min(mb->m_pkthdr.len, (int)sizeof(eh)), (caddr_t)&eh);
+        if (eh.evl_encap_proto == htons(ETHERTYPE_VLAN)) {
+                if (mb->m_pkthdr.len < ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN)
+                        return (0);
+                eth_type = ntohs(eh.evl_proto);
+                off = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
         } else {
-                eth_type = ntohs(eh->evl_encap_proto);
-                eth_hdr_len = ETHER_HDR_LEN;
+                eth_type = ntohs(eh.evl_encap_proto);
+                off = ETHER_HDR_LEN;
         }
-        if (mb->m_len < eth_hdr_len)
-                return (0);
         switch (eth_type) {
         case ETHERTYPE_IP:
-                ip = (struct ip *)(mb->m_data + eth_hdr_len);
-                if (mb->m_len < eth_hdr_len + sizeof(*ip))
+                if (mb->m_pkthdr.len < off + (int)sizeof(ip))
                         return (0);
-                if (ip->ip_p != IPPROTO_TCP && ip->ip_p != IPPROTO_UDP)
+                m_copydata(mb, off, sizeof(ip), (caddr_t)&ip);
+                if (ip.ip_p != IPPROTO_TCP && ip.ip_p != IPPROTO_UDP)
                         return (0);
-                ip_hlen = ip->ip_hl << 2;
-                eth_hdr_len += ip_hlen;
-                break;
+                return (off + (ip.ip_hl << 2));
         case ETHERTYPE_IPV6:
-                ip6 = (struct ip6_hdr *)(mb->m_data + eth_hdr_len);
-                if (mb->m_len < eth_hdr_len + sizeof(*ip6))
+                if (mb->m_pkthdr.len < off + (int)sizeof(ip6))
                         return (0);
-                if (ip6->ip6_nxt != IPPROTO_TCP && ip6->ip6_nxt != IPPROTO_UDP)
-                        return (0);
-                eth_hdr_len += sizeof(*ip6);
-                break;
+                m_copydata(mb, off, sizeof(ip6), (caddr_t)&ip6);
+                nxt = ip6.ip6_nxt;
+                off += sizeof(ip6);
+                for (n = 0; n < 8; n++) {
+                        if (nxt == IPPROTO_TCP || nxt == IPPROTO_UDP)
+                                return (off);
+                        if (nxt != IPPROTO_HOPOPTS && nxt != IPPROTO_ROUTING &&
+                            nxt != IPPROTO_DSTOPTS)
+                                return (0);	/* fragment, ICMPv6, ... */
+                        if (mb->m_pkthdr.len < off + (int)sizeof(ext))
+                                return (0);
+                        m_copydata(mb, off, sizeof(ext), (caddr_t)&ext);
+                        nxt = ext.ip6e_nxt;
+                        off += (ext.ip6e_len + 1) << 3;
+                }
+                return (0);
         default:
                 return (0);
         }
-        /*
-        if (mb->m_len < eth_hdr_len + sizeof(*th))
-        return (0);
-        th = (struct tcphdr *)(mb->m_data + eth_hdr_len);
-        tcp_hlen = th->th_off << 2;
-        eth_hdr_len += tcp_hlen;
-        if (mb->m_len < eth_hdr_len)
-        return (0);
-        */
-        return (eth_hdr_len);
 }
 
 static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
@@ -10295,6 +10414,37 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
                 IFQ_DRV_DEQUEUE(&ifp->if_snd, m_head);	/* Remove(get) data from system transmit queue */
                 if (m_head == NULL) {
                         break;
+                }
+
+                /*
+                 * NextBSD: the TSO, checksum and padding helpers read the
+                 * Ethernet, IP and L4 headers from the first mbuf. When
+                 * ether_output() prepends the Ethernet header in an mbuf of
+                 * its own they found nothing, and an IPv6 checksum or TSO6
+                 * descriptor went out with header offset 0, which stops the
+                 * RTL8125 TX engine. Make the headers contiguous first.
+                 */
+                {
+                        int hlen = min(m_head->m_pkthdr.len, (int)MHLEN);
+
+                        if (m_head->m_len < hlen &&
+                            (m_head->m_pkthdr.csum_flags &
+                            (CSUM_TSO | RE_CSUM_FEATURES)) != 0) {
+                                static int logged;
+
+                                if (!logged) {
+                                        logged = 1;
+                                        device_printf(sc->dev,
+                                            "offloaded frame with split headers (first mbuf %d of %d bytes, csum_flags 0x%x): pulled up\n",
+                                            m_head->m_len, m_head->m_pkthdr.len,
+                                            (unsigned)m_head->m_pkthdr.csum_flags);
+                                }
+                                m_head = m_pullup(m_head, hlen);
+                                if (m_head == NULL) {
+                                        if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
+                                        continue;
+                                }
+                        }
                 }
 
                 if (sc->re_type == MACFG_80 || sc->re_type == MACFG_81 ||
@@ -10409,6 +10559,27 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
                                 /*
                                  * RTL8168C/RTL816CP/RTL8111C/RTL8111CP
                                  */
+                                if (m_head->m_pkthdr.csum_flags &
+                                    (CSUM_TCP_IPV6 | CSUM_UDP_IPV6)) {
+                                        const uint16_t l4hoffset =
+                                                re_get_l4hdr_offset(m_head);
+
+                                        if (l4hoffset == 0) {
+                                                /* No header offset: a V6F
+                                                   descriptor without one
+                                                   stops the TX engine. */
+                                                static int warned;
+
+                                                if (!warned) {
+                                                        warned = 1;
+                                                        device_printf(sc->dev,
+                                                            "IPv6 TX checksum: no L4 header, sent without offload\n");
+                                                }
+                                                goto process_vlan;
+                                        }
+                                        opts2 |= RL_CS_V6F |
+                                                 (l4hoffset << RL_TDESC_CMD_CSUM_TCPHO_SHIFT);
+                                }
                                 if (re_get_eth_type(m_head) == ETHERTYPE_IP)
                                         opts2 |= RL_IPV4CS;
                                 if (m_head->m_pkthdr.csum_flags &
@@ -10417,14 +10588,6 @@ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
                                 else if (m_head->m_pkthdr.csum_flags &
                                          (CSUM_UDP | CSUM_UDP_IPV6))
                                         opts2 |= RL_UDPCS;
-                                if (m_head->m_pkthdr.csum_flags &
-                                    (CSUM_TCP_IPV6 | CSUM_UDP_IPV6)) {
-                                        const uint16_t l4hoffset =
-                                                re_get_l4hdr_offset(m_head);
-
-                                        opts2 |= RL_CS_V6F |
-                                                 (l4hoffset << RL_TDESC_CMD_CSUM_TCPHO_SHIFT);
-                                }
                         }
                         goto process_vlan;
                 }
@@ -10520,6 +10683,7 @@ static void re_start_tx(struct re_softc	*sc)
         }
 
         _re_start_tx(sc);
+        sc->re_tx_watchdog = 5;
 }
 
 /*
@@ -10796,6 +10960,10 @@ static void re_txeof(struct re_softc *sc, u_int32_t qid)  	/* Transmit OK/ERR ha
                 sc->re_desc.tx_last_index[qid] = tx_last_index;
                 ifp->if_drv_flags &= ~IFF_DRV_OACTIVE;
         }
+
+        /* disarm the watchdog on empty ring, never postpone it. */
+        if (tx_cur_index == tx_last_index)
+                sc->re_tx_watchdog = 0;
 
         /* prevent tx stop. */
         if (tx_cur_index != tx_last_index)
@@ -11209,8 +11377,11 @@ static void re_int_task_poll(void *arg, int npending)
         re_intr = true;
 #endif //OS_VER>=VERSION(7,0)
 
-        if (re_intr)
+        if (re_intr) {
                 sc->recheck_desc_ownbit = true;
+                if (re_tx_intr_recheck(sc, ifp))
+                        re_intr = false;
+        }
 
         RE_UNLOCK(sc);
 
@@ -11227,6 +11398,7 @@ static void re_int_task_poll(void *arg, int npending)
 
         /* Re-enable interrupts. */
         CSR_WRITE_2(sc, RE_IMR, RE_INTRS);
+        (void)CSR_READ_2(sc, RE_ISR);
 }
 
 static void re_int_task(void *arg, int npending)
@@ -11298,8 +11470,11 @@ static void re_int_task(void *arg, int npending)
         re_intr = true;
 #endif //OS_VER>=VERSION(7,0)
 
-        if (re_intr)
+        if (re_intr) {
                 sc->recheck_desc_ownbit = true;
+                if (re_tx_intr_recheck(sc, ifp))
+                        re_intr = false;
+        }
 
         RE_UNLOCK(sc);
 
@@ -11316,6 +11491,7 @@ static void re_int_task(void *arg, int npending)
 
         /* Re-enable interrupts. */
         CSR_WRITE_2(sc, RE_IMR, RE_INTRS);
+        (void)CSR_READ_2(sc, RE_ISR);
 }
 
 static void re_int_task_8125_poll(void *arg, int npending)
@@ -11353,8 +11529,11 @@ static void re_int_task_8125_poll(void *arg, int npending)
         re_intr = true;
 #endif //OS_VER>=VERSION(7,0)
 
-        if (re_intr)
+        if (re_intr) {
                 sc->recheck_desc_ownbit = true;
+                if (re_tx_intr_recheck(sc, ifp))
+                        re_intr = false;
+        }
 
         RE_UNLOCK(sc);
 
@@ -11371,6 +11550,7 @@ static void re_int_task_8125_poll(void *arg, int npending)
 
         /* Re-enable interrupts. */
         re_enable_imr_8125(sc);
+        (void)re_get_isr_8125(sc);
 }
 
 static void re_int_task_8125(void *arg, int npending)
@@ -11421,8 +11601,11 @@ static void re_int_task_8125(void *arg, int npending)
         re_intr = true;
 #endif //OS_VER>=VERSION(7,0)
 
-        if (re_intr)
+        if (re_intr) {
                 sc->recheck_desc_ownbit = true;
+                if (re_tx_intr_recheck(sc, ifp))
+                        re_intr = false;
+        }
 
         RE_UNLOCK(sc);
 
@@ -11439,6 +11622,7 @@ static void re_int_task_8125(void *arg, int npending)
 
         /* Re-enable interrupts. */
         re_enable_imr_8125(sc);
+        (void)re_get_isr_8125(sc);
 }
 
 static void re_set_multicast_reg(struct re_softc *sc, u_int32_t mask0,
@@ -12031,9 +12215,62 @@ static void re_tick(void *xsc)
                 re_start_timer(sc);
         }
 
+        re_tx_watchdog(sc);
+
         RE_UNLOCK(sc);
 
         return;
+}
+
+static void re_tx_watchdog(struct re_softc *sc)
+{
+        struct ifnet *ifp;
+        u_int32_t isr, imr, txcfg;
+
+        if (sc->re_tx_watchdog == 0 || --sc->re_tx_watchdog != 0)
+                return;
+
+        ifp = RE_GET_IFNET(sc);
+        if (sc->HwSuppIsrVer > 0) {
+                /* Report the configured mask; V2 SET/CLEAR has no readback. */
+                isr = re_get_isr_8125(sc);
+                imr = re_get_default_imr_8125(sc);
+        } else {
+                isr = CSR_READ_2(sc, RE_ISR);
+                imr = CSR_READ_2(sc, RE_IMR);
+        }
+        txcfg = CSR_READ_4(sc, RE_TXCFG);
+        re_txeof(sc, default_tx_qid);
+        if (sc->re_desc.tx_cur_index[default_tx_qid] ==
+            sc->re_desc.tx_last_index[default_tx_qid]) {
+                device_printf(sc->dev,
+                              "TX watchdog: missed completion (ISR 0x%08x IMR 0x%08x)\n",
+                              isr, imr);
+                if (!IFQ_DRV_IS_EMPTY(&ifp->if_snd))
+                        re_start_locked(ifp, default_tx_qid);
+                return;
+        }
+
+        device_printf(sc->dev,
+                      "TX watchdog: stalled (TX %u/%u, ISR 0x%08x IMR 0x%08x TXCFG 0x%08x)\n",
+                      sc->re_desc.tx_cur_index[default_tx_qid],
+                      sc->re_desc.tx_last_index[default_tx_qid],
+                      isr, imr, txcfg);
+        if (txcfg == 0xffffffff) {
+                device_printf(sc->dev, "controller not responding\n");
+                return;
+        }
+
+#if OS_VER < VERSION(11,0)
+        ifp->if_oerrors++;
+#else
+        if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
+#endif
+        re_reset(sc);
+        re_init_unlock(sc);
+        re_start_timer(sc);
+        if (!IFQ_DRV_IS_EMPTY(&ifp->if_snd))
+                re_start_locked(ifp, default_tx_qid);
 }
 
 #if OS_VER < VERSION(7,0)

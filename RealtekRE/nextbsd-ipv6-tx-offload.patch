@@ -1,0 +1,203 @@
+--- a/src/if_re.c
++++ b/src/if_re.c
+@@ -9677,7 +9677,12 @@
+ 
+         if (sc->re_tx_cstag) {
+                 ifp->if_capenable |= IFCAP_TXCSUM;
+-                ifp->if_hwassist |= RE_CSUM_FEATURES;
++                ifp->if_hwassist |= RE_CSUM_FEATURES_IPV4;
++                /* IPv6 only while it's enabled (ifconfig txcsum6) */
++                if ((ifp->if_capenable & IFCAP_TXCSUM_IPV6) != 0)
++                        ifp->if_hwassist |= RE_CSUM_FEATURES_IPV6;
++                else
++                        ifp->if_hwassist &= ~RE_CSUM_FEATURES_IPV6;
+         }
+         if (sc->re_rx_cstag) {
+                 ifp->if_capenable |= IFCAP_RXCSUM;
+@@ -10314,60 +10319,66 @@
+         }
+ }
+ 
++/*
++ * The offset of the TCP or UDP header from the start of the frame, or 0
++ * when it can't be found. NextBSD: read the headers with m_copydata(), so
++ * an Ethernet header in its own mbuf (as ether_output() prepends it) still
++ * works, and step over IPv6 extension headers. Before, either case gave 0,
++ * the descriptor asked the chip to checksum IPv6 at offset 0, and the
++ * RTL8125 stopped fetching TX descriptors (TDU) for good.
++ */
+ static int
+ re_get_l4hdr_offset(struct mbuf *mb)
+ {
+-        struct ether_vlan_header *eh;
+-        //struct tcphdr *th;
+-        struct ip *ip;
+-        int ip_hlen;
+-        struct ip6_hdr *ip6;
+-        uint16_t eth_type;
+-        int eth_hdr_len;
++        struct ether_vlan_header eh;
++        struct ip ip;
++        struct ip6_hdr ip6;
++        struct ip6_ext ext;
++        uint16_t eth_type;
++        int off, nxt, n;
+ 
+-        eh = mtod(mb, struct ether_vlan_header *);
+-        if (mb->m_len < ETHER_HDR_LEN)
++        if (mb->m_pkthdr.len < ETHER_HDR_LEN)
+                 return (0);
+-        if (eh->evl_encap_proto == htons(ETHERTYPE_VLAN)) {
+-                eth_type = ntohs(eh->evl_proto);
+-                eth_hdr_len = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
++        m_copydata(mb, 0, min(mb->m_pkthdr.len, (int)sizeof(eh)), (caddr_t)&eh);
++        if (eh.evl_encap_proto == htons(ETHERTYPE_VLAN)) {
++                if (mb->m_pkthdr.len < ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN)
++                        return (0);
++                eth_type = ntohs(eh.evl_proto);
++                off = ETHER_HDR_LEN + ETHER_VLAN_ENCAP_LEN;
+         } else {
+-                eth_type = ntohs(eh->evl_encap_proto);
+-                eth_hdr_len = ETHER_HDR_LEN;
++                eth_type = ntohs(eh.evl_encap_proto);
++                off = ETHER_HDR_LEN;
+         }
+-        if (mb->m_len < eth_hdr_len)
+-                return (0);
+         switch (eth_type) {
+         case ETHERTYPE_IP:
+-                ip = (struct ip *)(mb->m_data + eth_hdr_len);
+-                if (mb->m_len < eth_hdr_len + sizeof(*ip))
++                if (mb->m_pkthdr.len < off + (int)sizeof(ip))
+                         return (0);
+-                if (ip->ip_p != IPPROTO_TCP && ip->ip_p != IPPROTO_UDP)
++                m_copydata(mb, off, sizeof(ip), (caddr_t)&ip);
++                if (ip.ip_p != IPPROTO_TCP && ip.ip_p != IPPROTO_UDP)
+                         return (0);
+-                ip_hlen = ip->ip_hl << 2;
+-                eth_hdr_len += ip_hlen;
+-                break;
++                return (off + (ip.ip_hl << 2));
+         case ETHERTYPE_IPV6:
+-                ip6 = (struct ip6_hdr *)(mb->m_data + eth_hdr_len);
+-                if (mb->m_len < eth_hdr_len + sizeof(*ip6))
++                if (mb->m_pkthdr.len < off + (int)sizeof(ip6))
+                         return (0);
+-                if (ip6->ip6_nxt != IPPROTO_TCP && ip6->ip6_nxt != IPPROTO_UDP)
+-                        return (0);
+-                eth_hdr_len += sizeof(*ip6);
+-                break;
++                m_copydata(mb, off, sizeof(ip6), (caddr_t)&ip6);
++                nxt = ip6.ip6_nxt;
++                off += sizeof(ip6);
++                for (n = 0; n < 8; n++) {
++                        if (nxt == IPPROTO_TCP || nxt == IPPROTO_UDP)
++                                return (off);
++                        if (nxt != IPPROTO_HOPOPTS && nxt != IPPROTO_ROUTING &&
++                            nxt != IPPROTO_DSTOPTS)
++                                return (0);	/* fragment, ICMPv6, ... */
++                        if (mb->m_pkthdr.len < off + (int)sizeof(ext))
++                                return (0);
++                        m_copydata(mb, off, sizeof(ext), (caddr_t)&ext);
++                        nxt = ext.ip6e_nxt;
++                        off += (ext.ip6e_len + 1) << 3;
++                }
++                return (0);
+         default:
+                 return (0);
+         }
+-        /*
+-        if (mb->m_len < eth_hdr_len + sizeof(*th))
+-        return (0);
+-        th = (struct tcphdr *)(mb->m_data + eth_hdr_len);
+-        tcp_hlen = th->th_off << 2;
+-        eth_hdr_len += tcp_hlen;
+-        if (mb->m_len < eth_hdr_len)
+-        return (0);
+-        */
+-        return (eth_hdr_len);
+ }
+ 
+ static void re_start_locked(struct ifnet *ifp, u_int32_t qid)
+@@ -10405,6 +10416,37 @@
+                         break;
+                 }
+ 
++                /*
++                 * NextBSD: the TSO, checksum and padding helpers read the
++                 * Ethernet, IP and L4 headers from the first mbuf. When
++                 * ether_output() prepends the Ethernet header in an mbuf of
++                 * its own they found nothing, and an IPv6 checksum or TSO6
++                 * descriptor went out with header offset 0, which stops the
++                 * RTL8125 TX engine. Make the headers contiguous first.
++                 */
++                {
++                        int hlen = min(m_head->m_pkthdr.len, (int)MHLEN);
++
++                        if (m_head->m_len < hlen &&
++                            (m_head->m_pkthdr.csum_flags &
++                            (CSUM_TSO | RE_CSUM_FEATURES)) != 0) {
++                                static int logged;
++
++                                if (!logged) {
++                                        logged = 1;
++                                        device_printf(sc->dev,
++                                            "offloaded frame with split headers (first mbuf %d of %d bytes, csum_flags 0x%x): pulled up\n",
++                                            m_head->m_len, m_head->m_pkthdr.len,
++                                            (unsigned)m_head->m_pkthdr.csum_flags);
++                                }
++                                m_head = m_pullup(m_head, hlen);
++                                if (m_head == NULL) {
++                                        if_inc_counter(ifp, IFCOUNTER_OERRORS, 1);
++                                        continue;
++                                }
++                        }
++                }
++
+                 if (sc->re_type == MACFG_80 || sc->re_type == MACFG_81 ||
+                     sc->re_type == MACFG_82 || sc->re_type == MACFG_83) {
+                         if (re_8125_pad(sc, m_head) != 0) {
+@@ -10517,22 +10559,35 @@
+                                 /*
+                                  * RTL8168C/RTL816CP/RTL8111C/RTL8111CP
+                                  */
+-                                if (re_get_eth_type(m_head) == ETHERTYPE_IP)
+-                                        opts2 |= RL_IPV4CS;
+                                 if (m_head->m_pkthdr.csum_flags &
+-                                    (CSUM_TCP | CSUM_TCP_IPV6))
+-                                        opts2 |= RL_TCPCS;
+-                                else if (m_head->m_pkthdr.csum_flags &
+-                                         (CSUM_UDP | CSUM_UDP_IPV6))
+-                                        opts2 |= RL_UDPCS;
+-                                if (m_head->m_pkthdr.csum_flags &
+                                     (CSUM_TCP_IPV6 | CSUM_UDP_IPV6)) {
+                                         const uint16_t l4hoffset =
+                                                 re_get_l4hdr_offset(m_head);
++
++                                        if (l4hoffset == 0) {
++                                                /* No header offset: a V6F
++                                                   descriptor without one
++                                                   stops the TX engine. */
++                                                static int warned;
+ 
++                                                if (!warned) {
++                                                        warned = 1;
++                                                        device_printf(sc->dev,
++                                                            "IPv6 TX checksum: no L4 header, sent without offload\n");
++                                                }
++                                                goto process_vlan;
++                                        }
+                                         opts2 |= RL_CS_V6F |
+                                                  (l4hoffset << RL_TDESC_CMD_CSUM_TCPHO_SHIFT);
+                                 }
++                                if (re_get_eth_type(m_head) == ETHERTYPE_IP)
++                                        opts2 |= RL_IPV4CS;
++                                if (m_head->m_pkthdr.csum_flags &
++                                    (CSUM_TCP | CSUM_TCP_IPV6))
++                                        opts2 |= RL_TCPCS;
++                                else if (m_head->m_pkthdr.csum_flags &
++                                         (CSUM_UDP | CSUM_UDP_IPV6))
++                                        opts2 |= RL_UDPCS;
+                         }
+                         goto process_vlan;
+                 }
