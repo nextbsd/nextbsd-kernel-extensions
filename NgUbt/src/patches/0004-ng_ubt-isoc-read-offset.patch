@@ -1,0 +1,58 @@
+ng_ubt: read each isochronous frame's pieces from where the last one ended
+
+ubt_isoc_read_one_frame() reassembles SCO packets from isochronous
+frames in pieces: the header, then up to the length it gives, then the
+next packet. Every piece was copied from the start of the frame, not
+from where the frame's previous piece ended. A frame that holds a
+packet's 3-byte header and its first samples, or the end of one packet
+and the start of the next, which is every frame at a voice link's
+alternate setting, so gave each packet a second copy of its header and
+its samples three bytes late, with its last three bytes lost. On a CVSD
+link (16-bit samples) that turns speech into full-scale noise; mSBC
+mostly survived because bluetoothd finds its frames by their syncword.
+
+Keep the offset into the frame and copy from there.
+
+Origin: NextBSD (nextbsd/nextbsd#784). Upstream has the same code.
+Applies to: releng/15.1 sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c,
+after 0001-0003.
+
+--- a/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
++++ b/sys/netgraph/bluetooth/drivers/ubt/ng_ubt.c
+@@ -1434,11 +1434,13 @@
+ 	struct usb_page_cache	*pc;
+ 	struct mbuf		*m;
+ 	int			len, want, got, total;
++	int			off;	/* NextBSD (#784) */
+ 
+ 	/* Get existing SCO reassembly buffer */
+ 	pc = usbd_xfer_get_frame(xfer, 0);
+ 	m = sc->sc_isoc_in_buffer;
+ 	total = usbd_xfer_frame_len(xfer, frame_no);
++	off = 0;
+ 
+ 	/* While we have data in the frame */
+ 	while (total > 0) {
+@@ -1477,12 +1479,21 @@
+ 		if (got + len > want)
+ 			len = want - got;
+ 
+-		usbd_copy_out(pc, frame_no * usbd_xfer_max_framelen(xfer),
++		/*
++		 * NextBSD: from where the frame's last piece ended. Every
++		 * piece was copied from the start of the frame, so a frame
++		 * holding a packet's header and its first samples, or the end
++		 * of one packet and the start of the next, gave the packet a
++		 * second header and its samples three bytes late: CVSD speech
++		 * came out as noise (nextbsd/nextbsd#784).
++		 */
++		usbd_copy_out(pc, frame_no * usbd_xfer_max_framelen(xfer) + off,
+ 			mtod(m, uint8_t *) + m->m_pkthdr.len, len);
+ 
+ 		m->m_pkthdr.len += len;
+ 		m->m_len += len;
+ 		total -= len;
++		off += len;
+ 
+ 		/* Check if we got everything we wanted, if not - continue */
+ 		if (got != want)
