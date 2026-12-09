@@ -664,6 +664,28 @@ brcmf_newstate(struct ieee80211vap *vap, enum ieee80211_state nstate, int arg)
 
 done:
 	IEEE80211_LOCK(ic);
+	/*
+	 * NextBSD: a stale move to RUN (nextbsd/nextbsd#850). The link task
+	 * sets the BSS channel and queues RUN; net80211 runs it later, from
+	 * its own task. If the BSS is reset in between (a failed handshake, a
+	 * disconnect, a new network from wpa_supplicant: ieee80211_reset_bss()
+	 * puts IEEE80211_CHAN_ANYC back), sta_newstate() would follow that
+	 * marker as a pointer in ieee80211_sync_curchan() and panic. The join
+	 * this RUN was for is gone, so refuse it; if the firmware still has a
+	 * link, the link task sets the BSS up again. Not upstream.
+	 */
+	if (nstate == IEEE80211_S_RUN && !sc->detaching &&
+	    (ic->ic_bsschan == NULL ||
+	    ic->ic_bsschan == IEEE80211_CHAN_ANYC ||
+	    vap->iv_bss == NULL || vap->iv_bss->ni_chan == NULL ||
+	    vap->iv_bss->ni_chan == IEEE80211_CHAN_ANYC)) {
+		device_printf(sc->dev,
+		    "RUN after the BSS was reset: ignored (link_up=%d)\n",
+		    sc->link_up);
+		if (sc->link_up)
+			taskqueue_enqueue(taskqueue_thread, &sc->link_task);
+		return (ENETRESET);
+	}
 	{
 		int ret = bvap->newstate(vap, nstate, arg);
 

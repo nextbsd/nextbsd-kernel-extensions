@@ -22,6 +22,12 @@
     only when those are out of range. The search cut some access points' IE
     chains short, which left their RSN element unreadable: wpa_supplicant
     showed `[WPA2-?]` and never tried to join them.
+  - A move to RUN that arrives after the BSS was reset is refused
+    (nextbsd/nextbsd#850). The link task queues RUN; if a failed handshake or a
+    disconnect resets the BSS before net80211 runs it, the BSS channel is the
+    "any channel" marker again, and net80211 followed it as a pointer and
+    panicked (`ieee80211_sync_curchan`). Seen on a Pi 500+ after a wrong
+    passphrase.
 - **Why this and not base brcmfmac:** base brcmfmac (`sys/contrib/dev/broadcom/brcm80211`)
   is the LinuxKPI port. Its SDIO half is switched off because LinuxKPI has no
   SDIO layer (`linux/mmc/sdio_func.h` and friends do not exist in releng/15.1).
