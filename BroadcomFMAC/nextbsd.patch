@@ -70,19 +70,19 @@
  #include <sys/param.h>
  #include <sys/systm.h>
  #include <sys/bus.h>
-@@ -26,6 +28,11 @@
- #include <net/if_media.h>
+@@ -27,6 +29,11 @@
  #include <net/if_var.h>
  #include <net80211/ieee80211_var.h>
-+
+ 
 +#ifdef FDT
 +#include <dev/ofw/ofw_bus.h>
 +#include <dev/ofw/openfirm.h>
 +#endif
- 
++
  #include "cfg.h"
  
-@@ -459,7 +466,32 @@
+ static int brcmf_vap_transmit(if_t ifp, struct mbuf *m);
+@@ -459,6 +466,31 @@
  brcmf_get_macaddr(struct brcmf_softc *sc)
  {
  	int error;
@@ -98,7 +98,7 @@
 +		static const uint8_t zero[ETHER_ADDR_LEN];
 +		uint8_t mac[ETHER_ADDR_LEN];
 +		phandle_t node;
- 
++
 +		node = ofw_bus_get_node(sc->dev);
 +		if (node > 0 && OF_getprop(node, "local-mac-address", mac,
 +		    sizeof(mac)) == sizeof(mac) && memcmp(mac, zero,
@@ -111,10 +111,38 @@
 +		}
 +	}
 +#endif
-+
+ 
  	error = brcmf_fil_iovar_data_get(sc, "cur_etheraddr", sc->macaddr,
  	    ETHER_ADDR_LEN);
- 	if (error != 0) {
+@@ -632,6 +664,28 @@
+ 
+ done:
+ 	IEEE80211_LOCK(ic);
++	/*
++	 * NextBSD: a stale move to RUN (nextbsd/nextbsd#850). The link task
++	 * sets the BSS channel and queues RUN; net80211 runs it later, from
++	 * its own task. If the BSS is reset in between (a failed handshake, a
++	 * disconnect, a new network from wpa_supplicant: ieee80211_reset_bss()
++	 * puts IEEE80211_CHAN_ANYC back), sta_newstate() would follow that
++	 * marker as a pointer in ieee80211_sync_curchan() and panic. The join
++	 * this RUN was for is gone, so refuse it; if the firmware still has a
++	 * link, the link task sets the BSS up again. Not upstream.
++	 */
++	if (nstate == IEEE80211_S_RUN && !sc->detaching &&
++	    (ic->ic_bsschan == NULL ||
++	    ic->ic_bsschan == IEEE80211_CHAN_ANYC ||
++	    vap->iv_bss == NULL || vap->iv_bss->ni_chan == NULL ||
++	    vap->iv_bss->ni_chan == IEEE80211_CHAN_ANYC)) {
++		device_printf(sc->dev,
++		    "RUN after the BSS was reset: ignored (link_up=%d)\n",
++		    sc->link_up);
++		if (sc->link_up)
++			taskqueue_enqueue(taskqueue_thread, &sc->link_task);
++		return (ENETRESET);
++	}
+ 	{
+ 		int ret = bvap->newstate(vap, nstate, arg);
+ 
 --- a/src/scan.c
 +++ b/src/scan.c
 @@ -395,9 +395,29 @@
