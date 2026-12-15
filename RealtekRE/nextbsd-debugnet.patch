@@ -1,0 +1,112 @@
+--- a/src/if_re.c
++++ b/src/if_re.c
+@@ -73,6 +73,7 @@ __FBSDID("$FreeBSD: src/sys/dev/re/if_re.c,v " RE_VERSION __DATE__ " " __TIME__
+ #include <net/if_media.h>
+ 
+ #include <net/bpf.h>
++#include <net/debugnet.h>	/* NextBSD: netdump */
+ 
+ #include <vm/vm.h>              /* for vtophys */
+ #include <vm/pmap.h>            /* for vtophys */
+@@ -258,6 +259,8 @@ static void re_set_rx_packet_filter_in_sleep_state	__P((struct re_softc *));
+ static void re_set_rx_packet_filter	__P((struct re_softc *));
+ static void re_setmulti			__P((struct re_softc *));
+ static int  re_ioctl			__P((struct ifnet *, u_long, caddr_t));
++
++DEBUGNET_DEFINE(re);	/* NextBSD: netdump, see the end of the file */
+ static u_int8_t re_link_ok	__P((struct re_softc *));
+ static void re_stop_txrx	__P((struct re_softc *));
+ static void re_quiesce_dma_8125	__P((struct re_softc *));
+@@ -7463,6 +7466,7 @@ static int re_attach(device_t dev)
+ #else
+         ether_ifattach(ifp, eaddr);
+ #endif
++        DEBUGNET_SET(ifp, re);	/* NextBSD: netdump */
+ 
+ fail_intr:
+         if (error)
+@@ -11870,6 +11874,7 @@ static int re_ioctl(struct ifnet *ifp, u_long command, caddr_t data)
+                         //	printf("after mtu =%d\n",(int)ifp->if_mtu);
+                 }
+                 RE_UNLOCK(sc);
++                DEBUGNET_NOTIFY_MTU(ifp);	/* NextBSD: netdump */
+                 break;
+         case SIOCSIFFLAGS:
+                 RE_LOCK(sc);
+@@ -47533,3 +47538,76 @@ static void re_read_eeprom(struct re_softc *sc, caddr_t dest, int off, int cnt,
+ 
+         return;
+ }
++
++/*
++ * NextBSD: debugnet methods, so netdump(4) can send a kernel crash dump
++ * through this driver (dumpon -s <server> ... re0). Modelled on base re(4).
++ * They run with the scheduler stopped after a panic, where the driver lock is
++ * a no-op; it is taken anyway so the RX path's unlock/lock pairs stay valid.
++ */
++#ifdef DEBUGNET
++static void
++re_debugnet_init(struct ifnet *ifp, int *nrxr, int *ncl, int *clsize)
++{
++        struct re_softc *sc = ifp->if_softc;
++
++        RE_LOCK(sc);
++        /* Same cluster size as the RX ring refill in _re_rxeof(). */
++        *nrxr = RL_RX_QUEUE_NUM;
++        *ncl = RE_RX_BUF_NUM;
++        if (sc->re_rx_mbuf_sz <= MCLBYTES)
++                *clsize = MCLBYTES;
++        else if (sc->re_rx_mbuf_sz <= MJUMPAGESIZE)
++                *clsize = MJUMPAGESIZE;
++        else if (sc->re_rx_mbuf_sz <= MJUM9BYTES)
++                *clsize = MJUM9BYTES;
++        else
++                *clsize = MJUM16BYTES;
++        RE_UNLOCK(sc);
++}
++
++static void
++re_debugnet_event(struct ifnet *ifp __unused, enum debugnet_ev event __unused)
++{
++}
++
++static int
++re_debugnet_transmit(struct ifnet *ifp, struct mbuf *m)
++{
++        struct re_softc *sc = ifp->if_softc;
++
++        if ((ifp->if_drv_flags & (IFF_DRV_RUNNING | IFF_DRV_OACTIVE)) !=
++            IFF_DRV_RUNNING || sc->link_state != LINK_STATE_UP ||
++            sc->driver_detach || sc->rx_fifo_overflow)
++                return (EBUSY);
++
++        /*
++         * The driver has a single transmit path, re_start_locked(), which
++         * takes frames from the send queue. Put this frame first and run it;
++         * a frame that doesn't fit stays queued and goes out on the next poll.
++         */
++        RE_LOCK(sc);
++        IFQ_DRV_PREPEND(&ifp->if_snd, m);
++        re_start_locked(ifp, default_tx_qid);
++        RE_UNLOCK(sc);
++        return (0);
++}
++
++static int
++re_debugnet_poll(struct ifnet *ifp, int count __unused)
++{
++        struct re_softc *sc = ifp->if_softc;
++
++        if ((ifp->if_drv_flags & IFF_DRV_RUNNING) == 0 ||
++            sc->link_state != LINK_STATE_UP)
++                return (EBUSY);
++
++        RE_LOCK(sc);
++        re_txeof(sc, default_tx_qid);
++        re_rxeof(sc);
++        if (!IFQ_DRV_IS_EMPTY(&ifp->if_snd))
++                re_start_locked(ifp, default_tx_qid);
++        RE_UNLOCK(sc);
++        return (0);
++}
++#endif /* DEBUGNET */

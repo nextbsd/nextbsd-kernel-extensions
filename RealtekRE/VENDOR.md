@@ -9,7 +9,7 @@
 - **License:** BSD-4-clause, in the header of `src/if_re.c`. Its advertising
   clause stays with the source.
 - **Files:** `src/if_re.c`, `src/if_rereg.h`, `src/Readme.txt` and
-  `src/Makefile.upstream` are upstream at `5a108ea`, except two NextBSD changes:
+  `src/Makefile.upstream` are upstream at `5a108ea`, except three NextBSD changes:
   - `nextbsd-pnp.patch`: a `MODULE_PNP_INFO` over the driver's own `re_devs[]`
     table, so the kext carries its device ids as PNP metadata, gets a generated
     PCI personality and autoloads (E21 D12). Without it the driver could only be
@@ -29,9 +29,18 @@
     Proven on an RTL8125 rev 0x05 (ASUS ROG Strix G16CH): stable with IPv6 and
     every offload on, no `hw.re` tunables. Which of these changes is the one
     that matters for that chip isn't isolated; keep them together.
+  - `nextbsd-debugnet.patch`: debugnet methods, so netdump(4) can send a
+    kernel crash dump through this driver (`dumpon -s <server> … re0`).
+    Without them `dumpon` says the interface driver does not support netdump.
+    Modelled on base re(4)'s: init reports the RX ring and the cluster size
+    `_re_rxeof()` refills with; transmit puts the frame first on the send
+    queue and runs `re_start_locked()`, the driver's only transmit path;
+    poll runs `re_txeof()`, `re_rxeof()` and any queued frames. Also
+    `DEBUGNET_NOTIFY_MTU` after an MTU change.
 - **Replaces base re(4)** (E21 D14): both are the `re` driver, so only one can
   exist. The kernel no longer compiles base `re` in.
 
 To update: copy the new upstream files over `src/`, re-apply
-`nextbsd-pnp.patch` and then `nextbsd-ipv6-tx-offload.patch` (both `patch -p1`
+`nextbsd-pnp.patch`, `nextbsd-ipv6-tx-offload.patch` and then
+`nextbsd-debugnet.patch` (each `patch -p1`
 from this directory), and update the commit and version above.
