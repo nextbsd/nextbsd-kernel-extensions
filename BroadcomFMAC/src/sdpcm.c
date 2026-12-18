@@ -19,6 +19,7 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/taskqueue.h>
 
 #include <net/if.h>
@@ -106,6 +107,77 @@ struct brcmf_event {
 
 /* Forward declarations */
 static void brcmf_sdpcm_poll(void *arg);
+
+/* RX frames drained per poll task run before the task requeues itself. */
+#define SDPCM_RX_BUDGET		50
+
+/*
+ * Default RX poll periods. sdiob has no SDIO card interrupt, so F2 is
+ * polled. A fixed 50 ms period caps TCP at a few frames per 50 ms and lets
+ * the firmware's RX queue overflow (AMPDU reorder holes, 200 ms seq waits).
+ * Poll fast only while frames flow; idle polling stays at 50 ms, which is
+ * the rate the original port found stable on the RPi4 Arasan SDHCI.
+ */
+#define SDPCM_POLL_BUSY_MS	2
+#define SDPCM_POLL_IDLE_MS	50
+#define SDPCM_POLL_HOLD_MS	500
+
+static int
+brcmf_sdpcm_ms_to_ticks(int ms)
+{
+	int t;
+
+	t = (int)(((int64_t)ms * hz + 999) / 1000);
+	return (t < 1 ? 1 : t);
+}
+
+static void
+brcmf_sdpcm_mark_activity(struct brcmf_softc *sc)
+{
+	atomic_store_int(&sc->sdpcm_last_activity, ticks);
+}
+
+/* Next poll delay: busy period while recent traffic, idle period otherwise. */
+static int
+brcmf_sdpcm_poll_ticks(struct brcmf_softc *sc)
+{
+	int since;
+
+	since = ticks - atomic_load_int(&sc->sdpcm_last_activity);
+	if (since >= 0 &&
+	    since < brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_hold_ms))
+		return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms));
+	return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_idle_ms));
+}
+
+/*
+ * Pull the next poll forward to the busy period. Called after TX: the
+ * peer's answer (TCP ACKs, data) arrives within milliseconds, and waiting
+ * for an idle-period poll would add up to 50 ms to every round trip.
+ */
+static void
+brcmf_sdpcm_arm_poll(struct brcmf_softc *sc, int t)
+{
+	atomic_store_int(&sc->sdpcm_poll_due, ticks + t);
+	callout_reset(&sc->sdpcm_callout, t, brcmf_sdpcm_poll, sc);
+}
+
+static void
+brcmf_sdpcm_kick_poll(struct brcmf_softc *sc)
+{
+	int t;
+
+	if (!sc->sdpcm_poll_started || sc->detaching)
+		return;
+	t = brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms);
+	/*
+	 * Only ever move the poll earlier: re-arming a poll that is already
+	 * due soon would keep pushing it out under steady TX and starve RX.
+	 */
+	if (atomic_load_int(&sc->sdpcm_poll_due) - ticks <= t)
+		return;
+	brcmf_sdpcm_arm_poll(sc, t);
+}
 
 /* BCDC command header */
 struct bcdc_dcmd {
@@ -656,6 +728,8 @@ brcmf_sdpcm_tx_task(void *arg, int pending)
 			    frame, BCDC_HEADER_LEN + pktlen);
 			if (error != ENOBUFS)
 				break;
+			if (i == 0)
+				sc->sdpcm_tx_credit_waits++;
 			/* Drain RX to get TX credits; process any frame received */
 			{
 				uint16_t chan, dlen;
@@ -679,11 +753,28 @@ brcmf_sdpcm_tx_task(void *arg, int pending)
 					}
 				}
 			}
-			DELAY(1000);
+			/*
+			 * Sleep without sdio_lock: a busy-wait with the lock
+			 * held kept the ioctl path off F2 for up to 50 ms per
+			 * packet. sdpcm_data_tx is only used by this task,
+			 * so the frame survives the unlock.
+			 */
+			sx_xunlock(&sc->sdio_lock);
+			pause_sbt("brcmtx", SBT_1MS, 0, 0);
+			sx_xlock(&sc->sdio_lock);
+			if (sc->fw_dead || sc->detaching)
+				break;
 		}
+		if (error != 0)
+			sc->tx_drops++;
+		else
+			sc->tx_count++;
 	}
 
 	sx_xunlock(&sc->sdio_lock);
+
+	brcmf_sdpcm_mark_activity(sc);
+	brcmf_sdpcm_kick_poll(sc);
 }
 
 /*
@@ -711,13 +802,19 @@ brcmf_sdpcm_rx_task(void *arg, int pending)
 	/* Check mailbox for firmware messages */
 	brcmf_sdpcm_hostmail(sc);
 
+	sc->sdpcm_rx_polls++;
+
 	/* Drain RX FIFO — queue mbufs for later delivery */
-	for (i = 0; i < 50; i++) {
+	for (i = 0; i < SDPCM_RX_BUDGET; i++) {
 		int error = brcmf_sdpcm_recv(sc, rxbuf,
 		    BRCMF_SDPCM_CTL_BUFSZ, &chan, &dlen, &payload);
-		if (error != 0)
+		if (error != 0) {
+			if (error != EAGAIN)
+				sc->sdpcm_rx_errors++;
 			break;
+		}
 
+		sc->sdpcm_rx_frames++;
 		if (chan == SDPCM_EVENT_CHANNEL)
 			brcmf_sdpcm_process_event(sc, payload, dlen);
 		else if (chan == SDPCM_DATA_CHANNEL) {
@@ -731,6 +828,12 @@ brcmf_sdpcm_rx_task(void *arg, int pending)
 	}
 
 	sx_xunlock(&sc->sdio_lock);
+
+	if (i > 0)
+		brcmf_sdpcm_mark_activity(sc);
+	/* Budget used up: more frames are likely queued, do not wait a tick. */
+	if (i == SDPCM_RX_BUDGET && sc->sdpcm_poll_started && !sc->detaching)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
 
 	/*
 	 * Deliver RX mbufs outside sdio_lock. if_input may trigger
@@ -757,11 +860,11 @@ brcmf_sdpcm_poll(void *arg)
 {
 	struct brcmf_softc *sc = arg;
 
-	if (sc->fw_dead || sc->detaching)
+	if (sc->fw_dead || sc->detaching || !sc->sdpcm_poll_started)
 		return;
 
 	taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
-	callout_reset(&sc->sdpcm_callout, hz / 20, brcmf_sdpcm_poll, sc);
+	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
 void
@@ -771,6 +874,12 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 	mtx_init(&sc->tx_queue_mtx, "brcmfmac_txq", NULL, MTX_DEF);
 	sc->tx_queue_head = NULL;
 	sc->tx_queue_tail = &sc->tx_queue_head;
+
+	sc->sdpcm_poll_busy_ms = SDPCM_POLL_BUSY_MS;
+	sc->sdpcm_poll_idle_ms = SDPCM_POLL_IDLE_MS;
+	sc->sdpcm_poll_hold_ms = SDPCM_POLL_HOLD_MS;
+	sc->sdpcm_last_activity = ticks - brcmf_sdpcm_ms_to_ticks(
+	    SDPCM_POLL_HOLD_MS) - 1;
 
 	TASK_INIT(&sc->sdpcm_rx_task, 0, brcmf_sdpcm_rx_task, sc);
 	TASK_INIT(&sc->sdpcm_tx_task, 0, brcmf_sdpcm_tx_task, sc);
@@ -787,7 +896,55 @@ brcmf_sdpcm_start_poll(struct brcmf_softc *sc)
 	if (sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 1;
-	callout_reset(&sc->sdpcm_callout, hz / 20, brcmf_sdpcm_poll, sc);
+	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
+}
+
+static int
+brcmf_sdpcm_sysctl_ms(SYSCTL_HANDLER_ARGS)
+{
+	int *field = arg1;
+	int val, error;
+
+	val = *field;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val < 1 || val > 1000)
+		return (EINVAL);
+	*field = val;
+	return (0);
+}
+
+void
+brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid_list *list;
+
+	ctx = device_get_sysctl_ctx(sc->dev);
+	list = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_busy_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_busy_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "SDIO RX poll period while frames flow (ms)");
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_idle_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_idle_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "SDIO RX poll period when idle (ms)");
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_hold_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_hold_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "Time after the last frame to keep the busy poll period (ms)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_frames", CTLFLAG_RD,
+	    &sc->sdpcm_rx_frames, 0, "SDPCM frames read by the RX poll");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_errors", CTLFLAG_RD,
+	    &sc->sdpcm_rx_errors, 0, "F2 RX reads that failed (not empty)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_polls", CTLFLAG_RD,
+	    &sc->sdpcm_rx_polls, 0, "SDIO RX poll task runs");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "tx_credit_waits", CTLFLAG_RD,
+	    &sc->sdpcm_tx_credit_waits, 0,
+	    "TX frames that waited for firmware credits");
 }
 
 void
@@ -802,6 +959,8 @@ brcmf_sdpcm_stop_poll(struct brcmf_softc *sc)
 		taskqueue_drain(sc->sdpcm_tq, &sc->sdpcm_rx_task);
 		taskqueue_drain(sc->sdpcm_tq, &sc->sdpcm_tx_task);
 	}
+	/* A TX task that ran during the drain may have re-armed the poll. */
+	callout_drain(&sc->sdpcm_callout);
 }
 
 /*

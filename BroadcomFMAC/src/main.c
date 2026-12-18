@@ -355,6 +355,7 @@ brcmf_sdio_bus_attach(device_t dev)
 	sc->bus_ops = &brcmf_sdio_bus_ops;
 	mtx_init(&sc->ioctl_mtx, "brcmfmac_ioctl", NULL, MTX_DEF);
 	brcmf_sdpcm_init(sc);
+	brcmf_sdpcm_sysctl_init(sc);
 
 	error = brcmf_sdio_attach(sc);
 	if (error != 0)
