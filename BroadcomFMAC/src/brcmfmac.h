@@ -213,6 +213,12 @@ struct brcmf_softc {
 	uint32_t sdpcm_rx_frames;	/* frames read from F2 */
 	uint32_t sdpcm_rx_polls;	/* RX poll task runs */
 	uint32_t sdpcm_rx_errors;	/* failed F2 RX reads */
+	uint8_t *sdpcm_glombuf;		/* RX superframe being split */
+	uint32_t sdpcm_glom_len;	/* its length, 0 = none */
+	uint32_t sdpcm_glom_off;	/* next subframe */
+	uint32_t sdpcm_gloms;
+	uint32_t sdpcm_glom_frames;
+	uint32_t sdpcm_glom_bad;
 	uint32_t sdpcm_tx_credit_waits;	/* TX waits for firmware credits */
 	struct task sdpcm_rx_task;	/* RX processing task */
 	struct task sdpcm_tx_task;	/* TX processing task */

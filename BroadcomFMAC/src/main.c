@@ -278,8 +278,8 @@ brcmf_sdio_bus_start(struct brcmf_softc *sc)
 	else
 		device_printf(sc->dev, "cap iovar failed: %d\n", error);
 
-	/* Linux disables glom on SDIO during preinit. We do not support
-	 * glom descriptors yet; leaving it enabled can desynchronize F2 RX. */
+	/* Linux disables glom on SDIO during preinit. The BCM43455 still
+	 * sends RX superframes under load; sdpcm.c splits them. */
 	brcmf_fil_cmd_data_set(sc, 89 /* C_SET_GLOM */,
 	    &(uint32_t) { htole32(0) }, sizeof(uint32_t));
 

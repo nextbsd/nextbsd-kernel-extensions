@@ -72,6 +72,10 @@
  * avoiding DATA_CRC on the Arasan SDHCI + BCM43455 F2 port. */
 #define SDPCM_F2_BLKSZ		64
 
+/* RX superframes: 16544 bytes seen; F2 frame lengths are 16 bit. */
+#define SDPCM_GLOM_BUFSZ	65536
+#define SDPCM_GLOMDESC		0x80	/* SW header channel byte flag */
+
 /* Forward declarations */
 static struct mbuf *brcmf_sdpcm_rx_mbuf(struct brcmf_softc *sc,
     uint8_t *data, uint16_t len);
@@ -267,6 +271,94 @@ brcmf_sdpcm_send(struct brcmf_softc *sc, uint8_t channel,
 	return (error);
 }
 
+static int
+brcmf_sdpcm_hdr_ok(const uint8_t *p, uint32_t room)
+{
+	uint16_t len, comp;
+
+	if (room < SDPCM_HDRLEN)
+		return (0);
+	len = p[0] | (p[1] << 8);
+	comp = p[2] | (p[3] << 8);
+	return (len >= SDPCM_HDRLEN && len <= room && (len ^ comp) == 0xFFFF);
+}
+
+/*
+ * Hand out the next subframe of the superframe in sdpcm_glombuf.
+ * Each subframe is a complete SDPCM frame (HW + SW header). The firmware
+ * pads them to an alignment it does not announce without a glom
+ * descriptor, so the next one is the first checksum-valid header at the
+ * smallest power-of-two alignment after the current one.
+ */
+static int
+brcmf_sdpcm_glom_next(struct brcmf_softc *sc, uint16_t *channel_out,
+    uint16_t *datalen_out, uint8_t **payload_out)
+{
+	uint8_t *sub;
+	uint32_t off, next, a;
+	uint16_t slen, doff;
+
+	off = sc->sdpcm_glom_off;
+	if (off >= sc->sdpcm_glom_len ||
+	    !brcmf_sdpcm_hdr_ok(sc->sdpcm_glombuf + off,
+	    sc->sdpcm_glom_len - off)) {
+		sc->sdpcm_glom_len = 0;
+		return (EAGAIN);
+	}
+	sub = sc->sdpcm_glombuf + off;
+	slen = sub[0] | (sub[1] << 8);
+	doff = sub[7];
+	if (doff < SDPCM_HDRLEN || doff > slen) {
+		sc->sdpcm_glom_bad++;
+		sc->sdpcm_glom_len = 0;
+		return (EAGAIN);
+	}
+
+	sc->sdpcm_glom_off = sc->sdpcm_glom_len;
+	for (a = 4; a <= 64; a <<= 1) {
+		next = roundup2(off + slen, a);
+		if (next < sc->sdpcm_glom_len &&
+		    brcmf_sdpcm_hdr_ok(sc->sdpcm_glombuf + next,
+		    sc->sdpcm_glom_len - next)) {
+			sc->sdpcm_glom_off = next;
+			break;
+		}
+	}
+
+	sc->sdpcm_glom_frames++;
+	sc->sdpcm_fcmask = sub[8];
+	sc->sdpcm_max_seq = sub[9];
+	*channel_out = sub[5] & 0x0F;
+	*payload_out = sub + doff;
+	*datalen_out = slen - doff;
+	return (0);
+}
+
+/*
+ * Read the rest of a superframe whose first 64 bytes are in hdr.
+ */
+static int
+brcmf_sdpcm_glom_read(struct brcmf_softc *sc, const uint8_t *hdr,
+    uint16_t flen)
+{
+	uint8_t *gb = sc->sdpcm_glombuf;
+	uint32_t off, xfer;
+
+	if (flen <= 64)
+		return (EIO);
+	memcpy(gb, hdr, 64);
+	for (off = 64; off < flen; off += xfer) {
+		xfer = flen - off > 64 ? 64 : roundup2(flen - off, 4);
+		(void)SDIO_READ_EXTENDED(
+		    device_get_parent(sc->sdio_func2->dev),
+		    sc->sdio_func2->fn, 0x8000, xfer, gb + off, false);
+	}
+	sc->sdpcm_gloms++;
+	sc->sdpcm_glom_off = gb[7] < SDPCM_HDRLEN ? SDPCM_HDRLEN : gb[7];
+	sc->sdpcm_glom_len = flen;
+	return (0);
+}
+
 /*
  * Read a single SDPCM frame from F2.
  * First reads the 4-byte HW header to learn the frame length,
@@ -279,6 +371,11 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 	uint16_t flen, flen_comp, data_offset;
 	uint32_t rdsz;
 	int error;
+
+	if (sc->sdpcm_glom_len != 0 &&
+	    brcmf_sdpcm_glom_next(sc, channel_out, datalen_out,
+	    payload_out) == 0)
+		return (0);
 
 	/* Read one 64-byte block from the F2 FIFO. Block-mode reads
 	 * for more data than the FIFO holds fail, so read one block
@@ -304,6 +401,37 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 			    (peek ^ comp) != 0xFFFF)
 				return (error);
 		}
+	}
+
+	/*
+	 * Under load the firmware packs frames into superframes on the glom
+	 * channel, even with "bus:rxglom" 0. Dropping them lost most of
+	 * the traffic exactly when it was heavy.
+	 */
+	if ((buf[5] & 0x0F) == SDPCM_GLOM_CHANNEL &&
+	    (buf[5] & SDPCM_GLOMDESC) != 0 && brcmf_sdpcm_hdr_ok(buf, 64)) {
+		/*
+		 * Glom descriptor: it lists the subframe lengths of the
+		 * superframe that follows. That superframe carries its own
+		 * headers, so the descriptor is only consumed. Callers
+		 * ignore the glom channel.
+		 */
+		*channel_out = SDPCM_GLOM_CHANNEL;
+		*payload_out = buf;
+		*datalen_out = 0;
+		return (0);
+	}
+	if ((buf[5] & 0x0F) == SDPCM_GLOM_CHANNEL &&
+	    brcmf_sdpcm_hdr_ok(buf, SDPCM_GLOM_BUFSZ)) {
+		error = brcmf_sdpcm_glom_read(sc, buf,
+		    buf[0] | (buf[1] << 8));
+		if (error != 0)
+			return (error);
+		if (brcmf_sdpcm_glom_next(sc, channel_out, datalen_out,
+		    payload_out) == 0)
+			return (0);
+		sc->sdpcm_glom_bad++;
+		return (EIO);
 	}
 
 	/* If frame is larger than 64 bytes, fetch the exact remainder.
@@ -881,6 +1009,9 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 	sc->sdpcm_last_activity = ticks - brcmf_sdpcm_ms_to_ticks(
 	    SDPCM_POLL_HOLD_MS) - 1;
 
+	sc->sdpcm_glombuf = malloc(SDPCM_GLOM_BUFSZ, M_BRCMFMAC, M_WAITOK);
+	sc->sdpcm_glom_len = 0;
+
 	TASK_INIT(&sc->sdpcm_rx_task, 0, brcmf_sdpcm_rx_task, sc);
 	TASK_INIT(&sc->sdpcm_tx_task, 0, brcmf_sdpcm_tx_task, sc);
 	callout_init(&sc->sdpcm_callout, 1);
@@ -938,6 +1069,12 @@ brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
 	    "Time after the last frame to keep the busy poll period (ms)");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_frames", CTLFLAG_RD,
 	    &sc->sdpcm_rx_frames, 0, "SDPCM frames read by the RX poll");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_gloms", CTLFLAG_RD,
+	    &sc->sdpcm_gloms, 0, "RX superframes read");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_glom_frames", CTLFLAG_RD,
+	    &sc->sdpcm_glom_frames, 0, "Frames taken from RX superframes");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_glom_bad", CTLFLAG_RD,
+	    &sc->sdpcm_glom_bad, 0, "RX superframes with a bad subframe");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_errors", CTLFLAG_RD,
 	    &sc->sdpcm_rx_errors, 0, "F2 RX reads that failed (not empty)");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_polls", CTLFLAG_RD,
@@ -987,6 +1124,8 @@ brcmf_sdpcm_cleanup(struct brcmf_softc *sc)
 	mtx_unlock(&sc->tx_queue_mtx);
 	mtx_destroy(&sc->tx_queue_mtx);
 	sx_destroy(&sc->sdio_lock);
+	free(sc->sdpcm_glombuf, M_BRCMFMAC);
+	sc->sdpcm_glombuf = NULL;
 }
 
 /*
