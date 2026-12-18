@@ -271,6 +271,35 @@ brcmf_sdpcm_send(struct brcmf_softc *sc, uint8_t channel,
 	return (error);
 }
 
+/*
+ * Read the rest of the current F2 frame. One command per 64-byte block
+ * kept the bus busy for 655 us per KB, more than half of every second
+ * under load; one multi-block CMD53 for the whole blocks takes 111 us.
+ * The tail is read in byte mode, so nothing past the frame is read.
+ */
+static void
+brcmf_sdpcm_f2_read(struct brcmf_softc *sc, uint8_t *dst, uint32_t len)
+{
+	device_t bus = device_get_parent(sc->sdio_func2->dev);
+	uint32_t off, xfer;
+
+	off = 0;
+	if (len >= 2 * SDPCM_F2_BLKSZ) {
+		xfer = rounddown2(len, SDPCM_F2_BLKSZ);
+		if (xfer > 511 * SDPCM_F2_BLKSZ)
+			xfer = 511 * SDPCM_F2_BLKSZ;
+		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		    xfer, dst, false);
+		off = xfer;
+	}
+	for (; off < len; off += xfer) {
+		xfer = len - off > SDPCM_F2_BLKSZ ? SDPCM_F2_BLKSZ :
+		    roundup2(len - off, 4);
+		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		    xfer, dst + off, false);
+	}
+}
+
 static int
 brcmf_sdpcm_hdr_ok(const uint8_t *p, uint32_t room)
 {
@@ -342,17 +371,11 @@ brcmf_sdpcm_glom_read(struct brcmf_softc *sc, const uint8_t *hdr,
     uint16_t flen)
 {
 	uint8_t *gb = sc->sdpcm_glombuf;
-	uint32_t off, xfer;
 
 	if (flen <= 64)
 		return (EIO);
 	memcpy(gb, hdr, 64);
-	for (off = 64; off < flen; off += xfer) {
-		xfer = flen - off > 64 ? 64 : roundup2(flen - off, 4);
-		(void)SDIO_READ_EXTENDED(
-		    device_get_parent(sc->sdio_func2->dev),
-		    sc->sdio_func2->fn, 0x8000, xfer, gb + off, false);
-	}
+	brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
 	sc->sdpcm_gloms++;
 	sc->sdpcm_glom_off = gb[7] < SDPCM_HDRLEN ? SDPCM_HDRLEN : gb[7];
 	sc->sdpcm_glom_len = flen;
@@ -435,29 +458,12 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 	}
 
 	/* If frame is larger than 64 bytes, fetch the exact remainder.
-	 * Use 64-byte reads throughout. Larger multiblock CMD53 reads on
-	 * BCM2711's Arasan controller are the failure mode that produced
-	 * repeated controller timeouts (e.g. 576/1152-byte F2 reads) and
-	 * eventual CAM queue corruption. */
+	 * Multi-block reads timed out on BCM2711's Arasan controller; the
+	 * BCM2712 SDHCI handles them, as it does multi-block TX. */
 	{
 		uint16_t peek_flen = buf[0] | (buf[1] << 8);
-		if (peek_flen > 64 && peek_flen <= bufsz) {
-			uint32_t remain = peek_flen - 64;
-			uint32_t off = 64;
-
-			while (remain > 0) {
-				uint32_t xfer = remain > 64 ? 64 : remain;
-
-				error = SDIO_READ_EXTENDED(
-				    device_get_parent(sc->sdio_func2->dev),
-				    sc->sdio_func2->fn, 0x8000, xfer,
-				    buf + off, false);
-				off += xfer;
-				remain -= xfer;
-				/* ignore error on follow-up reads if we have
-				 * enough data for the frame */
-			}
-		}
+		if (peek_flen > 64 && peek_flen <= bufsz)
+			brcmf_sdpcm_f2_read(sc, buf + 64, peek_flen - 64);
 	}
 
 	flen = buf[0] | (buf[1] << 8);
