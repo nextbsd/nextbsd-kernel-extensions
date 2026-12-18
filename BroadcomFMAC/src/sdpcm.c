@@ -126,6 +126,13 @@ static void brcmf_sdpcm_poll(void *arg);
 #define SDPCM_POLL_IDLE_MS	50
 #define SDPCM_POLL_HOLD_MS	500
 
+/*
+ * With the SDIO card interrupt the chip says when frames wait, and the
+ * poll only backs it up: a lost interrupt or an RX run skipped while an
+ * ioctl held the bus costs at most this long.
+ */
+#define SDPCM_POLL_IRQ_MS	100
+
 static int
 brcmf_sdpcm_ms_to_ticks(int ms)
 {
@@ -147,6 +154,8 @@ brcmf_sdpcm_poll_ticks(struct brcmf_softc *sc)
 {
 	int since;
 
+	if (sc->sdpcm_irq)
+		return (brcmf_sdpcm_ms_to_ticks(SDPCM_POLL_IRQ_MS));
 	since = ticks - atomic_load_int(&sc->sdpcm_last_activity);
 	if (since >= 0 &&
 	    since < brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_hold_ms))
@@ -171,7 +180,8 @@ brcmf_sdpcm_kick_poll(struct brcmf_softc *sc)
 {
 	int t;
 
-	if (!sc->sdpcm_poll_started || sc->detaching)
+	/* The answer to a TX raises the card interrupt by itself. */
+	if (!sc->sdpcm_poll_started || sc->detaching || sc->sdpcm_irq)
 		return;
 	t = brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms);
 	/*
@@ -667,6 +677,14 @@ brcmf_sdpcm_ioctl(struct brcmf_softc *sc, uint32_t cmd, int set,
 done:
 	sx_xunlock(&sc->sdio_lock);
 
+	/*
+	 * An interrupt-driven RX run that found the bus held by this ioctl
+	 * gave up; frames that arrived meanwhile would wait for the backup
+	 * poll.
+	 */
+	if (sc->sdpcm_irq && sc->sdpcm_poll_started && !sc->detaching)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
+
 	/* Deliver queued RX mbufs outside sdio_lock */
 	while (rx_list != NULL) {
 		struct mbuf *m = rx_list;
@@ -1027,12 +1045,77 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 	taskqueue_start_threads(&sc->sdpcm_tq, 1, PI_NET, "brcmfmac_sdpcm");
 }
 
+/*
+ * SDIO card interrupt, F1. Runs in sdiob's interrupt thread, which keeps
+ * the host's card interrupt masked until this returns and then unmasks
+ * it. The chip holds DAT1 low while a SDIO core INTSTATUS bit that
+ * HOSTINTMASK lets through is set, so the status is cleared here, before
+ * returning; leaving that to the RX task would bring the interrupt
+ * straight back until the task ran. Clearing before the RX task drains
+ * is safe: a frame that arrives after the clear sets FRAME_IND again.
+ */
+static void
+brcmf_sdpcm_isr(void *arg)
+{
+	struct brcmf_softc *sc = arg;
+	uint32_t intst;
+
+	sx_xlock(&sc->sdio_lock);
+	intst = brcmf_sdio_bp_read32(sc, sc->sdiocore.base + SD_REG_INTSTATUS);
+	if (intst != 0)
+		brcmf_sdio_bp_write32(sc,
+		    sc->sdiocore.base + SD_REG_INTSTATUS, intst);
+	/*
+	 * Dead firmware cannot be told to stop raising the interrupt; with
+	 * the mask cleared the chip stops asserting it.
+	 */
+	if (sc->fw_dead)
+		brcmf_sdio_bp_write32(sc,
+		    sc->sdiocore.base + SD_REG_HOSTINTMASK, 0);
+	sx_xunlock(&sc->sdio_lock);
+
+	sc->sdpcm_irqs++;
+	if (intst == 0)
+		sc->sdpcm_irq_empty++;
+	if (!sc->fw_dead && !sc->detaching && sc->sdpcm_poll_started)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
+}
+
+/*
+ * The chip's interrupt comes through F1. Linux claims F2 as well, with a
+ * no-op handler, so IEN enables both as the firmware expects; claiming it
+ * also keeps sdiob from reporting an unhandled function if F2 ever pends.
+ */
+static void
+brcmf_sdpcm_isr_f2(void *arg __unused)
+{
+}
+
 void
 brcmf_sdpcm_start_poll(struct brcmf_softc *sc)
 {
+	int error;
+
 	if (sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 1;
+
+	/* The handler reads the SDIO core's status, so it needs the core. */
+	if (sc->sdiocore.base == 0)
+		error = ENXIO;
+	else
+		error = sdio_claim_irq(sc->sdio_func1, brcmf_sdpcm_isr, sc);
+	if (error == 0) {
+		error = sdio_claim_irq(sc->sdio_func2, brcmf_sdpcm_isr_f2, sc);
+		if (error != 0)
+			(void)sdio_release_irq(sc->sdio_func1);
+	}
+	if (error == 0)
+		sc->sdpcm_irq = 1;
+	else
+		device_printf(sc->dev, "no SDIO card interrupt (%d), "
+		    "polling RX\n", error);
+
 	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
@@ -1073,6 +1156,13 @@ brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
 	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
 	    &sc->sdpcm_poll_hold_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
 	    "Time after the last frame to keep the busy poll period (ms)");
+	SYSCTL_ADD_INT(ctx, list, OID_AUTO, "irq", CTLFLAG_RD,
+	    &sc->sdpcm_irq, 0, "RX driven by the SDIO card interrupt");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "irqs", CTLFLAG_RD,
+	    &sc->sdpcm_irqs, 0, "SDIO card interrupts serviced");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "irq_empty", CTLFLAG_RD,
+	    &sc->sdpcm_irq_empty, 0,
+	    "SDIO card interrupts with no SDIO core status bit set");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_frames", CTLFLAG_RD,
 	    &sc->sdpcm_rx_frames, 0, "SDPCM frames read by the RX poll");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_gloms", CTLFLAG_RD,
@@ -1096,6 +1186,16 @@ brcmf_sdpcm_stop_poll(struct brcmf_softc *sc)
 	if (!sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 0;
+	/*
+	 * Release before draining: sdiob waits for a running handler, and
+	 * the handler may still enqueue the RX task. Called without
+	 * sdio_lock, which the handler takes.
+	 */
+	if (sc->sdpcm_irq) {
+		(void)sdio_release_irq(sc->sdio_func2);
+		(void)sdio_release_irq(sc->sdio_func1);
+		sc->sdpcm_irq = 0;
+	}
 	callout_drain(&sc->sdpcm_callout);
 
 	if (sc->sdpcm_tq != NULL) {
