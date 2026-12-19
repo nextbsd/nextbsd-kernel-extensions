@@ -941,7 +941,7 @@ brcmf_vap_transmit(if_t ifp, struct mbuf *m)
 		eh = mtod(m, struct ether_header *);
 		etype = ntohs(eh->ether_type);
 	}
-	device_printf(sc->dev, "vap_transmit: state=%d etype=0x%04x len=%u\n",
+	BRCMF_DBG(sc, "vap_transmit: state=%d etype=0x%04x len=%u\n",
 	    vap->iv_state, etype, m->m_pkthdr.len);
 
 	if (vap->iv_state != IEEE80211_S_RUN) {

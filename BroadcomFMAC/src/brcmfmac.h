@@ -204,7 +204,22 @@ struct brcmf_softc {
 	uint8_t sdpcm_data_tx[2048];	/* BCDC+payload for brcmf_sdpcm_tx */
 	uint8_t sdpcm_poll_rx[BRCMF_SDPCM_CTL_BUFSZ]; /* RX poll buffer */
 	int sdpcm_poll_started;		/* guard for stop_poll */
-	struct callout sdpcm_callout;	/* RX poll callout (50ms) */
+	struct callout sdpcm_callout;	/* RX poll callout */
+	int sdpcm_poll_busy_ms;		/* RX poll period while traffic flows */
+	int sdpcm_poll_idle_ms;		/* RX poll period when idle */
+	int sdpcm_poll_hold_ms;		/* stay at busy period this long */
+	int sdpcm_last_activity;	/* ticks of last RX/TX frame */
+	int sdpcm_poll_due;		/* ticks the RX poll callout fires */
+	uint32_t sdpcm_rx_frames;	/* frames read from F2 */
+	uint32_t sdpcm_rx_polls;	/* RX poll task runs */
+	uint32_t sdpcm_rx_errors;	/* failed F2 RX reads */
+	uint8_t *sdpcm_glombuf;		/* RX superframe being split */
+	uint32_t sdpcm_glom_len;	/* its length, 0 = none */
+	uint32_t sdpcm_glom_off;	/* next subframe */
+	uint32_t sdpcm_gloms;
+	uint32_t sdpcm_glom_frames;
+	uint32_t sdpcm_glom_bad;
+	uint32_t sdpcm_tx_credit_waits;	/* TX waits for firmware credits */
 	struct task sdpcm_rx_task;	/* RX processing task */
 	struct task sdpcm_tx_task;	/* TX processing task */
 	struct taskqueue *sdpcm_tq;	/* dedicated taskqueue for rx/tx tasks */
@@ -438,6 +453,7 @@ void brcmf_sdpcm_process_rx(struct brcmf_softc *sc,
 void brcmf_sdpcm_init(struct brcmf_softc *sc);
 void brcmf_sdpcm_start_poll(struct brcmf_softc *sc);
 void brcmf_sdpcm_stop_poll(struct brcmf_softc *sc);
+void brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc);
 void brcmf_sdpcm_cleanup(struct brcmf_softc *sc);
 
 /* fwil.c - Firmware interface layer */

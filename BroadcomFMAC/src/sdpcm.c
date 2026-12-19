@@ -19,6 +19,7 @@
 #include <sys/mutex.h>
 #include <sys/proc.h>
 #include <sys/socket.h>
+#include <sys/sysctl.h>
 #include <sys/taskqueue.h>
 
 #include <net/if.h>
@@ -71,6 +72,10 @@
  * avoiding DATA_CRC on the Arasan SDHCI + BCM43455 F2 port. */
 #define SDPCM_F2_BLKSZ		64
 
+/* RX superframes: 16544 bytes seen; F2 frame lengths are 16 bit. */
+#define SDPCM_GLOM_BUFSZ	65536
+#define SDPCM_GLOMDESC		0x80	/* SW header channel byte flag */
+
 /* Forward declarations */
 static struct mbuf *brcmf_sdpcm_rx_mbuf(struct brcmf_softc *sc,
     uint8_t *data, uint16_t len);
@@ -106,6 +111,77 @@ struct brcmf_event {
 
 /* Forward declarations */
 static void brcmf_sdpcm_poll(void *arg);
+
+/* RX frames drained per poll task run before the task requeues itself. */
+#define SDPCM_RX_BUDGET		50
+
+/*
+ * Default RX poll periods. sdiob has no SDIO card interrupt, so F2 is
+ * polled. A fixed 50 ms period caps TCP at a few frames per 50 ms and lets
+ * the firmware's RX queue overflow (AMPDU reorder holes, 200 ms seq waits).
+ * Poll fast only while frames flow; idle polling stays at 50 ms, which is
+ * the rate the original port found stable on the RPi4 Arasan SDHCI.
+ */
+#define SDPCM_POLL_BUSY_MS	2
+#define SDPCM_POLL_IDLE_MS	50
+#define SDPCM_POLL_HOLD_MS	500
+
+static int
+brcmf_sdpcm_ms_to_ticks(int ms)
+{
+	int t;
+
+	t = (int)(((int64_t)ms * hz + 999) / 1000);
+	return (t < 1 ? 1 : t);
+}
+
+static void
+brcmf_sdpcm_mark_activity(struct brcmf_softc *sc)
+{
+	atomic_store_int(&sc->sdpcm_last_activity, ticks);
+}
+
+/* Next poll delay: busy period while recent traffic, idle period otherwise. */
+static int
+brcmf_sdpcm_poll_ticks(struct brcmf_softc *sc)
+{
+	int since;
+
+	since = ticks - atomic_load_int(&sc->sdpcm_last_activity);
+	if (since >= 0 &&
+	    since < brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_hold_ms))
+		return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms));
+	return (brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_idle_ms));
+}
+
+/*
+ * Pull the next poll forward to the busy period. Called after TX: the
+ * peer's answer (TCP ACKs, data) arrives within milliseconds, and waiting
+ * for an idle-period poll would add up to 50 ms to every round trip.
+ */
+static void
+brcmf_sdpcm_arm_poll(struct brcmf_softc *sc, int t)
+{
+	atomic_store_int(&sc->sdpcm_poll_due, ticks + t);
+	callout_reset(&sc->sdpcm_callout, t, brcmf_sdpcm_poll, sc);
+}
+
+static void
+brcmf_sdpcm_kick_poll(struct brcmf_softc *sc)
+{
+	int t;
+
+	if (!sc->sdpcm_poll_started || sc->detaching)
+		return;
+	t = brcmf_sdpcm_ms_to_ticks(sc->sdpcm_poll_busy_ms);
+	/*
+	 * Only ever move the poll earlier: re-arming a poll that is already
+	 * due soon would keep pushing it out under steady TX and starve RX.
+	 */
+	if (atomic_load_int(&sc->sdpcm_poll_due) - ticks <= t)
+		return;
+	brcmf_sdpcm_arm_poll(sc, t);
+}
 
 /* BCDC command header */
 struct bcdc_dcmd {
@@ -196,6 +272,117 @@ brcmf_sdpcm_send(struct brcmf_softc *sc, uint8_t channel,
 }
 
 /*
+ * Read the rest of the current F2 frame. One command per 64-byte block
+ * kept the bus busy for 655 us per KB, more than half of every second
+ * under load; one multi-block CMD53 for the whole blocks takes 111 us.
+ * The tail is read in byte mode, so nothing past the frame is read.
+ */
+static void
+brcmf_sdpcm_f2_read(struct brcmf_softc *sc, uint8_t *dst, uint32_t len)
+{
+	device_t bus = device_get_parent(sc->sdio_func2->dev);
+	uint32_t off, xfer;
+
+	off = 0;
+	if (len >= 2 * SDPCM_F2_BLKSZ) {
+		xfer = rounddown2(len, SDPCM_F2_BLKSZ);
+		if (xfer > 511 * SDPCM_F2_BLKSZ)
+			xfer = 511 * SDPCM_F2_BLKSZ;
+		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		    xfer, dst, false);
+		off = xfer;
+	}
+	for (; off < len; off += xfer) {
+		xfer = len - off > SDPCM_F2_BLKSZ ? SDPCM_F2_BLKSZ :
+		    roundup2(len - off, 4);
+		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		    xfer, dst + off, false);
+	}
+}
+
+static int
+brcmf_sdpcm_hdr_ok(const uint8_t *p, uint32_t room)
+{
+	uint16_t len, comp;
+
+	if (room < SDPCM_HDRLEN)
+		return (0);
+	len = p[0] | (p[1] << 8);
+	comp = p[2] | (p[3] << 8);
+	return (len >= SDPCM_HDRLEN && len <= room && (len ^ comp) == 0xFFFF);
+}
+
+/*
+ * Hand out the next subframe of the superframe in sdpcm_glombuf.
+ * Each subframe is a complete SDPCM frame (HW + SW header). The firmware
+ * pads them to an alignment it does not announce without a glom
+ * descriptor, so the next one is the first checksum-valid header at the
+ * smallest power-of-two alignment after the current one.
+ */
+static int
+brcmf_sdpcm_glom_next(struct brcmf_softc *sc, uint16_t *channel_out,
+    uint16_t *datalen_out, uint8_t **payload_out)
+{
+	uint8_t *sub;
+	uint32_t off, next, a;
+	uint16_t slen, doff;
+
+	off = sc->sdpcm_glom_off;
+	if (off >= sc->sdpcm_glom_len ||
+	    !brcmf_sdpcm_hdr_ok(sc->sdpcm_glombuf + off,
+	    sc->sdpcm_glom_len - off)) {
+		sc->sdpcm_glom_len = 0;
+		return (EAGAIN);
+	}
+	sub = sc->sdpcm_glombuf + off;
+	slen = sub[0] | (sub[1] << 8);
+	doff = sub[7];
+	if (doff < SDPCM_HDRLEN || doff > slen) {
+		sc->sdpcm_glom_bad++;
+		sc->sdpcm_glom_len = 0;
+		return (EAGAIN);
+	}
+
+	sc->sdpcm_glom_off = sc->sdpcm_glom_len;
+	for (a = 4; a <= 64; a <<= 1) {
+		next = roundup2(off + slen, a);
+		if (next < sc->sdpcm_glom_len &&
+		    brcmf_sdpcm_hdr_ok(sc->sdpcm_glombuf + next,
+		    sc->sdpcm_glom_len - next)) {
+			sc->sdpcm_glom_off = next;
+			break;
+		}
+	}
+
+	sc->sdpcm_glom_frames++;
+	sc->sdpcm_fcmask = sub[8];
+	sc->sdpcm_max_seq = sub[9];
+	*channel_out = sub[5] & 0x0F;
+	*payload_out = sub + doff;
+	*datalen_out = slen - doff;
+	return (0);
+}
+
+/*
+ * Read the rest of a superframe whose first 64 bytes are in hdr.
+ */
+static int
+brcmf_sdpcm_glom_read(struct brcmf_softc *sc, const uint8_t *hdr,
+    uint16_t flen)
+{
+	uint8_t *gb = sc->sdpcm_glombuf;
+
+	if (flen <= 64)
+		return (EIO);
+	memcpy(gb, hdr, 64);
+	brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
+	sc->sdpcm_gloms++;
+	sc->sdpcm_glom_off = gb[7] < SDPCM_HDRLEN ? SDPCM_HDRLEN : gb[7];
+	sc->sdpcm_glom_len = flen;
+	return (0);
+}
+
+/*
  * Read a single SDPCM frame from F2.
  * First reads the 4-byte HW header to learn the frame length,
  * then reads the full frame.
@@ -207,6 +394,11 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 	uint16_t flen, flen_comp, data_offset;
 	uint32_t rdsz;
 	int error;
+
+	if (sc->sdpcm_glom_len != 0 &&
+	    brcmf_sdpcm_glom_next(sc, channel_out, datalen_out,
+	    payload_out) == 0)
+		return (0);
 
 	/* Read one 64-byte block from the F2 FIFO. Block-mode reads
 	 * for more data than the FIFO holds fail, so read one block
@@ -234,30 +426,44 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 		}
 	}
 
+	/*
+	 * Under load the firmware packs frames into superframes on the glom
+	 * channel, even with "bus:rxglom" 0. Dropping them lost most of
+	 * the traffic exactly when it was heavy.
+	 */
+	if ((buf[5] & 0x0F) == SDPCM_GLOM_CHANNEL &&
+	    (buf[5] & SDPCM_GLOMDESC) != 0 && brcmf_sdpcm_hdr_ok(buf, 64)) {
+		/*
+		 * Glom descriptor: it lists the subframe lengths of the
+		 * superframe that follows. That superframe carries its own
+		 * headers, so the descriptor is only consumed. Callers
+		 * ignore the glom channel.
+		 */
+		*channel_out = SDPCM_GLOM_CHANNEL;
+		*payload_out = buf;
+		*datalen_out = 0;
+		return (0);
+	}
+	if ((buf[5] & 0x0F) == SDPCM_GLOM_CHANNEL &&
+	    brcmf_sdpcm_hdr_ok(buf, SDPCM_GLOM_BUFSZ)) {
+		error = brcmf_sdpcm_glom_read(sc, buf,
+		    buf[0] | (buf[1] << 8));
+		if (error != 0)
+			return (error);
+		if (brcmf_sdpcm_glom_next(sc, channel_out, datalen_out,
+		    payload_out) == 0)
+			return (0);
+		sc->sdpcm_glom_bad++;
+		return (EIO);
+	}
+
 	/* If frame is larger than 64 bytes, fetch the exact remainder.
-	 * Use 64-byte reads throughout. Larger multiblock CMD53 reads on
-	 * BCM2711's Arasan controller are the failure mode that produced
-	 * repeated controller timeouts (e.g. 576/1152-byte F2 reads) and
-	 * eventual CAM queue corruption. */
+	 * Multi-block reads timed out on BCM2711's Arasan controller; the
+	 * BCM2712 SDHCI handles them, as it does multi-block TX. */
 	{
 		uint16_t peek_flen = buf[0] | (buf[1] << 8);
-		if (peek_flen > 64 && peek_flen <= bufsz) {
-			uint32_t remain = peek_flen - 64;
-			uint32_t off = 64;
-
-			while (remain > 0) {
-				uint32_t xfer = remain > 64 ? 64 : remain;
-
-				error = SDIO_READ_EXTENDED(
-				    device_get_parent(sc->sdio_func2->dev),
-				    sc->sdio_func2->fn, 0x8000, xfer,
-				    buf + off, false);
-				off += xfer;
-				remain -= xfer;
-				/* ignore error on follow-up reads if we have
-				 * enough data for the frame */
-			}
-		}
+		if (peek_flen > 64 && peek_flen <= bufsz)
+			brcmf_sdpcm_f2_read(sc, buf + 64, peek_flen - 64);
 	}
 
 	flen = buf[0] | (buf[1] << 8);
@@ -656,6 +862,8 @@ brcmf_sdpcm_tx_task(void *arg, int pending)
 			    frame, BCDC_HEADER_LEN + pktlen);
 			if (error != ENOBUFS)
 				break;
+			if (i == 0)
+				sc->sdpcm_tx_credit_waits++;
 			/* Drain RX to get TX credits; process any frame received */
 			{
 				uint16_t chan, dlen;
@@ -679,11 +887,28 @@ brcmf_sdpcm_tx_task(void *arg, int pending)
 					}
 				}
 			}
-			DELAY(1000);
+			/*
+			 * Sleep without sdio_lock: a busy-wait with the lock
+			 * held kept the ioctl path off F2 for up to 50 ms per
+			 * packet. sdpcm_data_tx is only used by this task,
+			 * so the frame survives the unlock.
+			 */
+			sx_xunlock(&sc->sdio_lock);
+			pause_sbt("brcmtx", SBT_1MS, 0, 0);
+			sx_xlock(&sc->sdio_lock);
+			if (sc->fw_dead || sc->detaching)
+				break;
 		}
+		if (error != 0)
+			sc->tx_drops++;
+		else
+			sc->tx_count++;
 	}
 
 	sx_xunlock(&sc->sdio_lock);
+
+	brcmf_sdpcm_mark_activity(sc);
+	brcmf_sdpcm_kick_poll(sc);
 }
 
 /*
@@ -711,13 +936,19 @@ brcmf_sdpcm_rx_task(void *arg, int pending)
 	/* Check mailbox for firmware messages */
 	brcmf_sdpcm_hostmail(sc);
 
+	sc->sdpcm_rx_polls++;
+
 	/* Drain RX FIFO — queue mbufs for later delivery */
-	for (i = 0; i < 50; i++) {
+	for (i = 0; i < SDPCM_RX_BUDGET; i++) {
 		int error = brcmf_sdpcm_recv(sc, rxbuf,
 		    BRCMF_SDPCM_CTL_BUFSZ, &chan, &dlen, &payload);
-		if (error != 0)
+		if (error != 0) {
+			if (error != EAGAIN)
+				sc->sdpcm_rx_errors++;
 			break;
+		}
 
+		sc->sdpcm_rx_frames++;
 		if (chan == SDPCM_EVENT_CHANNEL)
 			brcmf_sdpcm_process_event(sc, payload, dlen);
 		else if (chan == SDPCM_DATA_CHANNEL) {
@@ -731,6 +962,12 @@ brcmf_sdpcm_rx_task(void *arg, int pending)
 	}
 
 	sx_xunlock(&sc->sdio_lock);
+
+	if (i > 0)
+		brcmf_sdpcm_mark_activity(sc);
+	/* Budget used up: more frames are likely queued, do not wait a tick. */
+	if (i == SDPCM_RX_BUDGET && sc->sdpcm_poll_started && !sc->detaching)
+		taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
 
 	/*
 	 * Deliver RX mbufs outside sdio_lock. if_input may trigger
@@ -757,11 +994,11 @@ brcmf_sdpcm_poll(void *arg)
 {
 	struct brcmf_softc *sc = arg;
 
-	if (sc->fw_dead || sc->detaching)
+	if (sc->fw_dead || sc->detaching || !sc->sdpcm_poll_started)
 		return;
 
 	taskqueue_enqueue(sc->sdpcm_tq, &sc->sdpcm_rx_task);
-	callout_reset(&sc->sdpcm_callout, hz / 20, brcmf_sdpcm_poll, sc);
+	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
 void
@@ -771,6 +1008,15 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 	mtx_init(&sc->tx_queue_mtx, "brcmfmac_txq", NULL, MTX_DEF);
 	sc->tx_queue_head = NULL;
 	sc->tx_queue_tail = &sc->tx_queue_head;
+
+	sc->sdpcm_poll_busy_ms = SDPCM_POLL_BUSY_MS;
+	sc->sdpcm_poll_idle_ms = SDPCM_POLL_IDLE_MS;
+	sc->sdpcm_poll_hold_ms = SDPCM_POLL_HOLD_MS;
+	sc->sdpcm_last_activity = ticks - brcmf_sdpcm_ms_to_ticks(
+	    SDPCM_POLL_HOLD_MS) - 1;
+
+	sc->sdpcm_glombuf = malloc(SDPCM_GLOM_BUFSZ, M_BRCMFMAC, M_WAITOK);
+	sc->sdpcm_glom_len = 0;
 
 	TASK_INIT(&sc->sdpcm_rx_task, 0, brcmf_sdpcm_rx_task, sc);
 	TASK_INIT(&sc->sdpcm_tx_task, 0, brcmf_sdpcm_tx_task, sc);
@@ -787,7 +1033,61 @@ brcmf_sdpcm_start_poll(struct brcmf_softc *sc)
 	if (sc->sdpcm_poll_started)
 		return;
 	sc->sdpcm_poll_started = 1;
-	callout_reset(&sc->sdpcm_callout, hz / 20, brcmf_sdpcm_poll, sc);
+	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
+}
+
+static int
+brcmf_sdpcm_sysctl_ms(SYSCTL_HANDLER_ARGS)
+{
+	int *field = arg1;
+	int val, error;
+
+	val = *field;
+	error = sysctl_handle_int(oidp, &val, 0, req);
+	if (error != 0 || req->newptr == NULL)
+		return (error);
+	if (val < 1 || val > 1000)
+		return (EINVAL);
+	*field = val;
+	return (0);
+}
+
+void
+brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
+{
+	struct sysctl_ctx_list *ctx;
+	struct sysctl_oid_list *list;
+
+	ctx = device_get_sysctl_ctx(sc->dev);
+	list = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
+
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_busy_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_busy_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "SDIO RX poll period while frames flow (ms)");
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_idle_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_idle_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "SDIO RX poll period when idle (ms)");
+	SYSCTL_ADD_PROC(ctx, list, OID_AUTO, "rx_poll_hold_ms",
+	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE,
+	    &sc->sdpcm_poll_hold_ms, 0, brcmf_sdpcm_sysctl_ms, "I",
+	    "Time after the last frame to keep the busy poll period (ms)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_frames", CTLFLAG_RD,
+	    &sc->sdpcm_rx_frames, 0, "SDPCM frames read by the RX poll");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_gloms", CTLFLAG_RD,
+	    &sc->sdpcm_gloms, 0, "RX superframes read");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_glom_frames", CTLFLAG_RD,
+	    &sc->sdpcm_glom_frames, 0, "Frames taken from RX superframes");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_glom_bad", CTLFLAG_RD,
+	    &sc->sdpcm_glom_bad, 0, "RX superframes with a bad subframe");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_errors", CTLFLAG_RD,
+	    &sc->sdpcm_rx_errors, 0, "F2 RX reads that failed (not empty)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_polls", CTLFLAG_RD,
+	    &sc->sdpcm_rx_polls, 0, "SDIO RX poll task runs");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "tx_credit_waits", CTLFLAG_RD,
+	    &sc->sdpcm_tx_credit_waits, 0,
+	    "TX frames that waited for firmware credits");
 }
 
 void
@@ -802,6 +1102,8 @@ brcmf_sdpcm_stop_poll(struct brcmf_softc *sc)
 		taskqueue_drain(sc->sdpcm_tq, &sc->sdpcm_rx_task);
 		taskqueue_drain(sc->sdpcm_tq, &sc->sdpcm_tx_task);
 	}
+	/* A TX task that ran during the drain may have re-armed the poll. */
+	callout_drain(&sc->sdpcm_callout);
 }
 
 /*
@@ -828,6 +1130,8 @@ brcmf_sdpcm_cleanup(struct brcmf_softc *sc)
 	mtx_unlock(&sc->tx_queue_mtx);
 	mtx_destroy(&sc->tx_queue_mtx);
 	sx_destroy(&sc->sdio_lock);
+	free(sc->sdpcm_glombuf, M_BRCMFMAC);
+	sc->sdpcm_glombuf = NULL;
 }
 
 /*
