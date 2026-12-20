@@ -20,6 +20,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
+env:
+  # The release this publishes: continuous-u-boot from main, beta-u-boot from the
+  # beta branch (nextbsd/nextbsd#796). The file is the same on both branches.
+  BUILD_RELEASE: ${{ (github.base_ref || github.ref_name) == 'beta' && 'beta' || 'continuous' }}
+
 jobs:
   build:
     name: build u-boot.bin (rpi_arm64)
@@ -74,9 +79,9 @@ jobs:
   # that release's notes on every publish. The asset names are stable, so
   # each publish replaces the last.
   publish:
-    name: publish continuous-u-boot
+    name: publish-u-boot
     needs: build
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    if: (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch')) && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
       contents: write
@@ -93,11 +98,11 @@ jobs:
           test -s out/u-boot.bin && test -s out/BUILDINFO
           ( cd out && sha256sum u-boot.bin > u-boot.bin.sha256 && cat u-boot.bin.sha256 )
 
-      - name: Publish to continuous-u-boot
+      - name: Publish to release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: continuous-u-boot
-          name: Continuous U-Boot build (Raspberry Pi 5)
+          tag_name: ${{ env.BUILD_RELEASE }}-u-boot
+          name: ${{ env.BUILD_RELEASE == 'beta' && 'Beta' || 'Continuous' }} U-Boot build (Raspberry Pi 5)
           body: |
             Rolling build of `u-boot.bin` for the Raspberry Pi 5 family, refreshed on every
             `main` change under `u-boot/`. It is the first stage of
