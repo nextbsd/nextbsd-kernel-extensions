@@ -18,7 +18,7 @@ the device; run `swapon /dev/zram0` yourself.
 ## Defaults and tunables
 
 Nothing needs configuring. At load the device is created when RAM is at most
-2 GB, with a size of 100% of RAM and a cap of 25% of RAM on the memory its
+2 GB, with a size of 200% of RAM and a cap of 50% of RAM on the memory its
 data may use. Storage is taken page by page when written, so an idle device
 costs only its page table (8 bytes per 4 KB of device).
 
@@ -29,8 +29,8 @@ Set before loading (kenv, `loader.conf`, or `cmdline.txt` on the Pi as
 | --- | --- | --- |
 | `enable` | 2 | 0 off, 1 on, 2 on if RAM <= `auto_max_mb` |
 | `auto_max_mb` | 2048 | limit for `enable=2` |
-| `size_pct` | 100 | device size, percent of RAM |
-| `mem_limit_pct` | 25 | cap on memory for stored data, percent of RAM |
+| `size_pct` | 200 | device size, percent of RAM |
+| `mem_limit_pct` | 50 | cap on memory for stored data, percent of RAM |
 | `soft_limit_pct` | 90 | above this percent of the cap only pages that compress to half a page or better are accepted; 100 turns it off |
 | `reserve_kb` | 0 | memory held back for the pageout daemon; 0 = RAM/256, at least 1536 and at most 4096 KB |
 | `size_mb`, `mem_limit_mb` | 0 | absolute sizes in MB, override the percentages |

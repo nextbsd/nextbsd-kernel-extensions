@@ -137,16 +137,23 @@ SYSCTL_UINT(_kern_zram, OID_AUTO, auto_max_mb, CTLFLAG_RWTUN,
     &zram_auto_max_mb, 0, "Largest RAM in MB for which enable=2 turns it on");
 
 /*
- * As large as RAM: the swap pager keeps the slot of a page it has read back
- * (and of every freed page until the kernel sends deletes), so the device
- * needs far more slots than the compressed data has pages, or it reports
- * "out of swap space" long before the memory cap is reached.
+ * Twice RAM: desktop pages compress about 3-5:1, so a cap of half of RAM
+ * holds far more than RAM's worth of pages; a smaller device would run
+ * out of slots ("out of swap space") long before the cap is reached. The
+ * swap pager also keeps the slot of a page it has read back. Unused slots
+ * cost only their page table entry (8 bytes per 4 KB).
  */
-static u_int zram_size_pct = 100;
+static u_int zram_size_pct = 200;
 SYSCTL_UINT(_kern_zram, OID_AUTO, size_pct, CTLFLAG_RWTUN, &zram_size_pct, 0,
     "Device size in percent of RAM");
 
-static u_int zram_mem_limit_pct = 25;
+/*
+ * Half of RAM: on a small machine with a desktop the cap, not the device,
+ * was what ran out first at 25%, and the OOM killer then took apps while
+ * half of RAM still held reclaimable data. More than half would leave too
+ * little for the page cache and the working set.
+ */
+static u_int zram_mem_limit_pct = 50;
 SYSCTL_UINT(_kern_zram, OID_AUTO, mem_limit_pct, CTLFLAG_RWTUN,
     &zram_mem_limit_pct, 0, "Most RAM the stored data may use, in percent");
 
