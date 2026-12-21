@@ -319,6 +319,8 @@ struct brcmf_softc {
 	uint32_t isr_task_count;
 	uint32_t tx_count;
 	uint32_t tx_drops;
+	uint32_t tx_notrun;		/* TX dropped: VAP not in RUN */
+	int tx_notrun_state;		/* VAP state at the last such drop */
 	uint32_t tx_complete_count;
 	uint32_t rx_complete_count;
 	uint32_t rx_deliver_fail;  /* m_get2 allocation failures */
@@ -349,6 +351,7 @@ struct brcmf_softc {
 
 	/* Link state */
 	int link_up;
+	int join_busy;			/* newstate(AUTH), which joins, is running */
 	struct task link_task;
 	struct task restart_task;
 	uint8_t join_bssid[6];
