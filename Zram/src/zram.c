@@ -127,14 +127,14 @@ struct zram_ctx {
 static SYSCTL_NODE(_kern, OID_AUTO, zram, CTLFLAG_RW | CTLFLAG_MPSAFE, 0,
     "Compressed RAM swap");
 
-/* 0 = off, 1 = on, 2 = on only if RAM <= auto_max_mb. */
-static int zram_enable = 2;
+/*
+ * On by default on every machine: an idle device costs only its page table,
+ * and machines with much RAM rarely swap, so there is nothing to gain from
+ * leaving it off.
+ */
+static int zram_enable = 1;
 SYSCTL_INT(_kern_zram, OID_AUTO, enable, CTLFLAG_RWTUN, &zram_enable, 0,
-    "0 = off, 1 = on, 2 = automatic (RAM <= auto_max_mb)");
-
-static u_int zram_auto_max_mb = 2048;
-SYSCTL_UINT(_kern_zram, OID_AUTO, auto_max_mb, CTLFLAG_RWTUN,
-    &zram_auto_max_mb, 0, "Largest RAM in MB for which enable=2 turns it on");
+    "0 = off, 1 = on");
 
 /*
  * Twice RAM: desktop pages compress about 3-5:1, so a cap of half of RAM
@@ -146,6 +146,15 @@ SYSCTL_UINT(_kern_zram, OID_AUTO, auto_max_mb, CTLFLAG_RWTUN,
 static u_int zram_size_pct = 200;
 SYSCTL_UINT(_kern_zram, OID_AUTO, size_pct, CTLFLAG_RWTUN, &zram_size_pct, 0,
     "Device size in percent of RAM");
+
+/*
+ * The page table grows with the device and is always allocated, so on a
+ * machine with much RAM the percentage alone would cost tens of MB for
+ * slots that are never used.
+ */
+static u_int zram_size_max_mb = 16384;
+SYSCTL_UINT(_kern_zram, OID_AUTO, size_max_mb, CTLFLAG_RWTUN,
+    &zram_size_max_mb, 0, "Largest device size in MB derived from size_pct");
 
 /*
  * Half of RAM: on a small machine with a desktop the cap, not the device,
@@ -803,18 +812,6 @@ zram_ram_bytes(void)
 	return ((uint64_t)physmem * PAGE_SIZE);
 }
 
-static bool
-zram_wanted(void)
-{
-	if (zram_enable == 0) {
-		return (false);
-	}
-	if (zram_enable == 1) {
-		return (true);
-	}
-	return (zram_ram_bytes() <= (uint64_t)zram_auto_max_mb << 20);
-}
-
 static void
 zram_ctx_destroy(struct zram_ctx *c)
 {
@@ -854,7 +851,8 @@ zram_create(void)
 	if (zram_size_mb != 0) {
 		zr.size = (uint64_t)zram_size_mb << 20;
 	} else {
-		zr.size = ram / 100 * zram_size_pct;
+		zr.size = MIN(ram / 100 * zram_size_pct,
+		    (uint64_t)zram_size_max_mb << 20);
 	}
 	if (zram_mem_limit_mb != 0) {
 		limit = (uint64_t)zram_mem_limit_mb << 20;
@@ -1039,9 +1037,8 @@ zram_load(void)
 {
 	int error;
 
-	if (!zram_wanted()) {
-		printf("zram: not enabled (kern.zram.enable=%d, %ju MB RAM)\n",
-		    zram_enable, (uintmax_t)(zram_ram_bytes() >> 20));
+	if (zram_enable == 0) {
+		printf("zram: not enabled (kern.zram.enable=0)\n");
 		return (0);
 	}
 	error = zram_create();
