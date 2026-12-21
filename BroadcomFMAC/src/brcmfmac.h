@@ -220,6 +220,9 @@ struct brcmf_softc {
 	uint32_t sdpcm_glom_frames;
 	uint32_t sdpcm_glom_bad;
 	uint32_t sdpcm_tx_credit_waits;	/* TX waits for firmware credits */
+	int sdpcm_irq;			/* SDIO card interrupt claimed */
+	uint32_t sdpcm_irqs;		/* card interrupts serviced */
+	uint32_t sdpcm_irq_empty;	/* ... that found no status bit set */
 	struct task sdpcm_rx_task;	/* RX processing task */
 	struct task sdpcm_tx_task;	/* TX processing task */
 	struct taskqueue *sdpcm_tq;	/* dedicated taskqueue for rx/tx tasks */
