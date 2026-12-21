@@ -76,6 +76,16 @@
 #define SDPCM_GLOM_BUFSZ	65536
 #define SDPCM_GLOMDESC		0x80	/* SW header channel byte flag */
 
+/* CCCR I/O abort register; takes the number of the function to abort. */
+#define SDIO_CCCR_ABORT		0x06
+/* SDIO core registers on F1 used to drop the rest of an RX frame. */
+#define SBSDIO_FUNC1_FRAMECTRL	0x1000D
+#define SFC_RF_TERM		0x01	/* terminate the current RX frame */
+#define SBSDIO_FUNC1_RFRAMEBCLO	0x1001B	/* bytes left in the RX frame */
+#define SBSDIO_FUNC1_RFRAMEBCHI	0x1001C
+/* Each poll is one CMD52; bounded so a wedged chip cannot hold sdio_lock. */
+#define SDPCM_RXFAIL_TRIES	1000
+
 /* Forward declarations */
 static struct mbuf *brcmf_sdpcm_rx_mbuf(struct brcmf_softc *sc,
     uint8_t *data, uint16_t len);
@@ -288,32 +298,94 @@ brcmf_sdpcm_send(struct brcmf_softc *sc, uint8_t channel,
 }
 
 /*
+ * Drop the rest of the current RX frame, as Linux's brcmf_sdio_rxfail()
+ * does without asking for a retransmit. Otherwise the next read starts
+ * in the middle of this frame and every frame after it is misparsed.
+ * abort also ends a CMD53 that failed, so the card leaves the transfer.
+ */
+static void
+brcmf_sdpcm_rxfail(struct brcmf_softc *sc, bool abort)
+{
+	struct sdio_func *f1 = sc->sdio_func1;
+	uint32_t left, last;
+	uint8_t hi, lo;
+	int err, i;
+
+	sc->sdpcm_rx_flushes++;
+	sc->sdpcm_glom_len = 0;
+	if (abort) {
+		sdio_f0_write_1(f1, SDIO_CCCR_ABORT, sc->sdio_func2->fn, &err);
+	}
+	sdio_write_1(f1, SBSDIO_FUNC1_FRAMECTRL, SFC_RF_TERM, &err);
+	if (err != 0) {
+		return;
+	}
+	last = 0xFFFF;
+	for (i = 0; i < SDPCM_RXFAIL_TRIES; i++) {
+		hi = sdio_read_1(f1, SBSDIO_FUNC1_RFRAMEBCHI, &err);
+		if (err != 0) {
+			return;
+		}
+		lo = sdio_read_1(f1, SBSDIO_FUNC1_RFRAMEBCLO, &err);
+		if (err != 0) {
+			return;
+		}
+		left = (hi << 8) | lo;
+		if (left == 0) {
+			return;
+		}
+		/* A count that grows means a new frame, not this one. */
+		if (hi > (last >> 8) && lo > (last & 0xFF)) {
+			return;
+		}
+		last = left;
+	}
+}
+
+/*
  * Read the rest of the current F2 frame. One command per 64-byte block
  * kept the bus busy for 655 us per KB, more than half of every second
  * under load; one multi-block CMD53 for the whole blocks takes 111 us.
+ * Multi-block reads timed out on BCM2711's Arasan controller, so they
+ * are used only where sdpcm_rx_multiblock says the host handles them.
  * The tail is read in byte mode, so nothing past the frame is read.
+ * On a failed read the caller must not use dst: part of it is stale.
  */
-static void
+static int
 brcmf_sdpcm_f2_read(struct brcmf_softc *sc, uint8_t *dst, uint32_t len)
 {
 	device_t bus = device_get_parent(sc->sdio_func2->dev);
 	uint32_t off, xfer;
+	int error;
 
 	off = 0;
-	if (len >= 2 * SDPCM_F2_BLKSZ) {
+	if (sc->sdpcm_rx_multiblock != 0 && len >= 2 * SDPCM_F2_BLKSZ) {
 		xfer = rounddown2(len, SDPCM_F2_BLKSZ);
-		if (xfer > 511 * SDPCM_F2_BLKSZ)
+		if (xfer > 511 * SDPCM_F2_BLKSZ) {
 			xfer = 511 * SDPCM_F2_BLKSZ;
-		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		}
+		error = SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
 		    xfer, dst, false);
+		if (error != 0) {
+			goto fail;
+		}
 		off = xfer;
 	}
 	for (; off < len; off += xfer) {
 		xfer = len - off > SDPCM_F2_BLKSZ ? SDPCM_F2_BLKSZ :
 		    roundup2(len - off, 4);
-		(void)SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
+		error = SDIO_READ_EXTENDED(bus, sc->sdio_func2->fn, 0x8000,
 		    xfer, dst + off, false);
+		if (error != 0) {
+			goto fail;
+		}
 	}
+	return (0);
+
+fail:
+	sc->sdpcm_rx_read_errors++;
+	brcmf_sdpcm_rxfail(sc, true);
+	return (error);
 }
 
 static int
@@ -387,11 +459,15 @@ brcmf_sdpcm_glom_read(struct brcmf_softc *sc, const uint8_t *hdr,
     uint16_t flen)
 {
 	uint8_t *gb = sc->sdpcm_glombuf;
+	int error;
 
 	if (flen <= 64)
 		return (EIO);
 	memcpy(gb, hdr, 64);
-	brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
+	error = brcmf_sdpcm_f2_read(sc, gb + 64, flen - 64);
+	if (error != 0) {
+		return (error);
+	}
 	sc->sdpcm_gloms++;
 	sc->sdpcm_glom_off = gb[7] < SDPCM_HDRLEN ? SDPCM_HDRLEN : gb[7];
 	sc->sdpcm_glom_len = flen;
@@ -437,8 +513,10 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 			uint16_t peek = buf[0] | (buf[1] << 8);
 			uint16_t comp = buf[2] | (buf[3] << 8);
 			if (peek == 0 || peek == 0xFFFF ||
-			    (peek ^ comp) != 0xFFFF)
+			    (peek ^ comp) != 0xFFFF) {
+				brcmf_sdpcm_rxfail(sc, true);
 				return (error);
+			}
 		}
 	}
 
@@ -473,26 +551,29 @@ brcmf_sdpcm_recv(struct brcmf_softc *sc, uint8_t *buf, uint16_t bufsz,
 		return (EIO);
 	}
 
-	/* If frame is larger than 64 bytes, fetch the exact remainder.
-	 * Multi-block reads timed out on BCM2711's Arasan controller; the
-	 * BCM2712 SDHCI handles them, as it does multi-block TX. */
-	{
-		uint16_t peek_flen = buf[0] | (buf[1] << 8);
-		if (peek_flen > 64 && peek_flen <= bufsz)
-			brcmf_sdpcm_f2_read(sc, buf + 64, peek_flen - 64);
-	}
-
 	flen = buf[0] | (buf[1] << 8);
 	flen_comp = buf[2] | (buf[3] << 8);
 
 	if (flen == 0 || flen == 0xFFFF)
 		return (EAGAIN);
 
-	if ((flen ^ flen_comp) != 0xFFFF)
+	/*
+	 * Any frame rejected here has bytes left in the FIFO; drop them so
+	 * the next read starts on a frame header.
+	 */
+	if ((flen ^ flen_comp) != 0xFFFF ||
+	    flen < SDPCM_HDRLEN || flen > bufsz) {
+		brcmf_sdpcm_rxfail(sc, false);
 		return (EIO);
+	}
 
-	if (flen < SDPCM_HDRLEN || flen > bufsz)
-		return (EIO);
+	/* If frame is larger than 64 bytes, fetch the exact remainder. */
+	if (flen > 64) {
+		error = brcmf_sdpcm_f2_read(sc, buf + 64, flen - 64);
+		if (error != 0) {
+			return (error);
+		}
+	}
 
 	sc->sdpcm_rx_seq = buf[4];
 	*channel_out = buf[5] & 0x0F;
@@ -1033,6 +1114,28 @@ brcmf_sdpcm_poll(void *arg)
 	brcmf_sdpcm_arm_poll(sc, brcmf_sdpcm_poll_ticks(sc));
 }
 
+/*
+ * Multi-block F2 reads are allowed only on hosts seen to handle them.
+ * They timed out on BCM2711's Arasan controller (Pi 4, Pi 400), and an
+ * unknown host is better slow than losing frames. The function device
+ * hangs off sdiob, which hangs off the host controller.
+ */
+static int
+brcmf_sdpcm_host_multiblock(struct brcmf_softc *sc)
+{
+	device_t sdiob, host;
+
+	sdiob = device_get_parent(sc->sdio_func2->dev);
+	host = sdiob != NULL ? device_get_parent(sdiob) : NULL;
+	if (host == NULL) {
+		return (0);
+	}
+	if (strcmp(device_get_name(host), "sdhci_bcm2712") == 0) {
+		return (1);
+	}
+	return (0);
+}
+
 void
 brcmf_sdpcm_init(struct brcmf_softc *sc)
 {
@@ -1049,6 +1152,7 @@ brcmf_sdpcm_init(struct brcmf_softc *sc)
 
 	sc->sdpcm_glombuf = malloc(SDPCM_GLOM_BUFSZ, M_BRCMFMAC, M_WAITOK);
 	sc->sdpcm_glom_len = 0;
+	sc->sdpcm_rx_multiblock = brcmf_sdpcm_host_multiblock(sc);
 
 	TASK_INIT(&sc->sdpcm_rx_task, 0, brcmf_sdpcm_rx_task, sc);
 	TASK_INIT(&sc->sdpcm_tx_task, 0, brcmf_sdpcm_tx_task, sc);
@@ -1197,6 +1301,15 @@ brcmf_sdpcm_sysctl_init(struct brcmf_softc *sc)
 	    &sc->sdpcm_glom_bad, 0, "RX superframes with a bad subframe");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_errors", CTLFLAG_RD,
 	    &sc->sdpcm_rx_errors, 0, "F2 RX reads that failed (not empty)");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_read_errors", CTLFLAG_RD,
+	    &sc->sdpcm_rx_read_errors, 0,
+	    "F2 RX reads that failed after the frame header");
+	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_flushes", CTLFLAG_RD,
+	    &sc->sdpcm_rx_flushes, 0,
+	    "RX frames terminated to resync after an error");
+	SYSCTL_ADD_INT(ctx, list, OID_AUTO, "rx_multiblock", CTLFLAG_RW,
+	    &sc->sdpcm_rx_multiblock, 0,
+	    "Read RX frames with multi-block CMD53 (1 on hosts known to work)");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "rx_polls", CTLFLAG_RD,
 	    &sc->sdpcm_rx_polls, 0, "SDIO RX poll task runs");
 	SYSCTL_ADD_UINT(ctx, list, OID_AUTO, "tx_credit_waits", CTLFLAG_RD,

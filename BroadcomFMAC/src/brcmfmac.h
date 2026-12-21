@@ -213,6 +213,9 @@ struct brcmf_softc {
 	uint32_t sdpcm_rx_frames;	/* frames read from F2 */
 	uint32_t sdpcm_rx_polls;	/* RX poll task runs */
 	uint32_t sdpcm_rx_errors;	/* failed F2 RX reads */
+	uint32_t sdpcm_rx_read_errors;	/* F2 reads that failed mid-frame */
+	uint32_t sdpcm_rx_flushes;	/* frames terminated to resync RX */
+	int sdpcm_rx_multiblock;	/* host takes multi-block F2 reads */
 	uint8_t *sdpcm_glombuf;		/* RX superframe being split */
 	uint32_t sdpcm_glom_len;	/* its length, 0 = none */
 	uint32_t sdpcm_glom_off;	/* next subframe */
