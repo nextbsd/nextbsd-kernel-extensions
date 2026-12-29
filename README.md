@@ -12,7 +12,7 @@ into the kernel. Plan: [E21](https://github.com/nextbsd/nextbsd-userland/wiki/E2
 
 ## What is here
 
-127 kexts (91 on amd64, 103 on arm64), one directory each, named after the kext (`IntelEM/`,
+129 kexts (92 on amd64, 105 on arm64), one directory each, named after the kext (`IntelEM/`,
 `RealtekRE/`, `Wlan/`, `AutoFS/`, …). Which modules are converted, and what each kext is called, is
 decided by data, not by the workflow:
 
@@ -74,6 +74,10 @@ directories are what gets edited. To add a kext, add a directory (or flip its ro
   no hardware, so its personality names IOResources (`tools/gen-resources-personality.sh`) and
   kextd has it loaded at boot. Needs nextbsd/nextbsd-kernel#485 (swapon_path) and #486
   (IOResources matching), and kextd from nextbsd/nextbsd-userland#781.
+- **`AwHDMIAudio` is NextBSD's own code** (`AwHDMIAudio/src/`, see `AwHDMIAudio/README.md`): sound
+  over HDMI on the Allwinner A64, where U-Boot sets up the picture and no driver owns the HDMI
+  node. It drives the audio side of the DesignWare transmitter and the I2S2 controller behind it,
+  leaves video alone, and autoloads through the HDMI node's compatible string.
 - **Every kext has something that loads it** (E21 kext loaders review, 2026-10-28). The kernel
   doesn't load modules by name, so a kext ships only if IOKit matching, another kext's
   `OSBundleLibraries`, or a planned userland loader brings it in: AutoFS through automount, the
