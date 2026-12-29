@@ -47,10 +47,12 @@ The switch also marks the picture as full range RGB in the AVI infoframe.
 
 ## Sample rate
 
-The audio PLL is shared with the analog codec and taken as found. The device
-reports the rate that results (`dev.pcm.N.sample_rate`); pcm(4) converts. When
-it is not 32, 44.1 or 48 kHz, the channel status says "not indicated" instead of
-claiming a standard rate.
+The device runs at exactly 48 kHz, 16 bit stereo; pcm(4) converts other rates.
+The audio PLL is shared with the analog codec, whose driver sets it to the same
+24.576 MHz. 44.1 kHz would need another PLL rate and detune the analog output.
+
+A kernel without nextbsd-kernel's patch 0188 cannot set the PLL to that rate;
+the kext then says so and does not attach.
 
 ## Sysctls
 
@@ -58,6 +60,5 @@ claiming a standard rate.
 |---|---|
 | `dev.pcm.N.hdmi_mode` | 1 HDMI signaling, 0 DVI (read and write) |
 | `dev.pcm.N.connected` | a sink asserts hot plug detect (audiod reads this) |
-| `dev.pcm.N.sample_rate` | rate the audio PLL yields |
 | `dev.pcm.N.fifo_underruns` | times the I2S transmit FIFO ran empty |
 | `dev.pcm.N.regs` | audio related register values, for reports |

@@ -58,11 +58,7 @@
 #define	AWHA_FC_AUDICONF0_CC_2CH	0x10
 #define	AWHA_FC_AUDSV_2CH_VALID		0xee
 #define	AWHA_FC_AUDSCHNLS7		0x106e
-#define	 AWHA_CHNLS7_FS_44100		0x00
-#define	 AWHA_CHNLS7_FS_UNKNOWN		0x01
 #define	 AWHA_CHNLS7_FS_48000		0x02
-#define	 AWHA_CHNLS7_FS_32000		0x03
-#define	 AWHA_CHNLS7_ACCURACY_VARIABLE	0x20
 #define	AWHA_FC_AUDSCHNLS8		0x106f
 #define	 AWHA_CHNLS8_WORDLEN_16		0x02
 #define	AWHA_AUD_CONF0_FIFO_RESET	0x80
@@ -118,6 +114,14 @@
 #define	I2S_MOD_TO_BCLK		8
 
 /*
+ * The audio PLL also clocks the analog codec, whose driver sets it to this
+ * same rate. 44.1 kHz would need 22.5792 MHz and detune the analog output, so
+ * pcm(4) converts everything to 48 kHz instead.
+ */
+#define	AWHA_RATE		48000
+#define	AWHA_PLL_HZ		(AWHA_RATE * I2S_BCLK_PER_FRAME * I2S_MOD_TO_BCLK)
+
+/*
  * The clock driver registers no module clock for I2S2 (the device tree
  * calls it CLK_I2S2), only an unnamed mux without the gate, so the gate and
  * source are set through the clock device's register interface.
@@ -154,13 +158,14 @@ struct awha_softc {
 	void			*i2s_ih;
 	device_t		ccu;
 	clk_t			bus_clk;
+	clk_t			pll;
 	hwreset_t		i2s_rst;
 	bool			mod_clk_on;
 	bool			bus_clk_on;
+	bool			pll_on;
 	bool			mixer_on;
 	bool			registered;
 
-	uint32_t		rate;
 	uint32_t		fmts[2];
 	struct pcmchan_caps	caps;
 
@@ -287,27 +292,6 @@ awha_hdmi_set_mode(struct awha_softc *sc, bool hdmi)
 	}
 }
 
-static uint8_t
-awha_channel_status_rate(uint32_t rate)
-{
-
-	switch (rate) {
-	case 32000:
-		return (AWHA_CHNLS7_FS_32000);
-	case 44100:
-		return (AWHA_CHNLS7_FS_44100);
-	case 48000:
-		return (AWHA_CHNLS7_FS_48000);
-	default:
-		/*
-		 * The audio PLL may miss the standard rates; claiming one
-		 * of them would be a lie the sink can detect.
-		 */
-		return (AWHA_CHNLS7_FS_UNKNOWN |
-		    AWHA_CHNLS7_ACCURACY_VARIABLE);
-	}
-}
-
 static void
 awha_hdmi_audio_setup(struct awha_softc *sc)
 {
@@ -335,7 +319,7 @@ awha_hdmi_audio_setup(struct awha_softc *sc)
 	 * the transmitter, which measures it: the audio and the pixel clock
 	 * come from different PLLs, so no fixed CTS would be right.
 	 */
-	n = 128 * sc->rate / 1000;
+	n = 128 * AWHA_RATE / 1000;
 	HDMI_WR(sc, HDMI_AUD_N3, 0);
 	HDMI_WR(sc, HDMI_AUD_CTS3, 0);
 	HDMI_WR(sc, HDMI_AUD_CTS2, 0);
@@ -351,7 +335,7 @@ awha_hdmi_audio_setup(struct awha_softc *sc)
 	HDMI_WR(sc, HDMI_FC_AUDICONF3, 0);
 	HDMI_WR(sc, HDMI_FC_AUDSCONF, 0);
 	HDMI_WR(sc, HDMI_FC_AUDSV, AWHA_FC_AUDSV_2CH_VALID);
-	HDMI_WR(sc, AWHA_FC_AUDSCHNLS7, awha_channel_status_rate(sc->rate));
+	HDMI_WR(sc, AWHA_FC_AUDSCHNLS7, AWHA_CHNLS7_FS_48000);
 	HDMI_WR(sc, AWHA_FC_AUDSCHNLS8, AWHA_CHNLS8_WORDLEN_16);
 }
 
@@ -546,10 +530,8 @@ awha_chan_setformat(kobj_t obj, void *data, uint32_t format)
 static uint32_t
 awha_chan_setspeed(kobj_t obj, void *data, uint32_t speed)
 {
-	struct awha_softc *sc;
 
-	sc = data;
-	return (sc->rate);
+	return (AWHA_RATE);
 }
 
 static uint32_t
@@ -796,8 +778,6 @@ awha_sysctl_init(struct awha_softc *sc)
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "regs",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    awha_sysctl_regs, "A", "Audio related register values");
-	SYSCTL_ADD_U32(ctx, children, OID_AUTO, "sample_rate", CTLFLAG_RD,
-	    &sc->rate, 0, "Sample rate the audio PLL yields");
 	SYSCTL_ADD_UINT(ctx, children, OID_AUTO, "fifo_underruns", CTLFLAG_RD,
 	    &sc->underruns, 0, "Times the I2S transmit FIFO ran empty");
 }
@@ -824,7 +804,6 @@ static int
 awha_attach_i2s(struct awha_softc *sc, phandle_t i2s)
 {
 	pcell_t *clocks;
-	clk_t pll;
 	uint64_t freq;
 	int error, ncells;
 
@@ -864,29 +843,32 @@ awha_attach_i2s(struct awha_softc *sc, phandle_t i2s)
 		device_printf(sc->dev, "cannot get the I2S2 reset\n");
 		return (error);
 	}
-	error = clk_get_by_name(sc->dev, AWHA_PLL_AUDIO, &pll);
+	error = clk_get_by_name(sc->dev, AWHA_PLL_AUDIO, &sc->pll);
 	if (error != 0) {
 		device_printf(sc->dev, "cannot get the audio PLL\n");
 		return (error);
 	}
-	error = clk_get_freq(pll, &freq);
-	clk_release(pll);
+	error = clk_set_freq(sc->pll, AWHA_PLL_HZ, 0);
+	if (error == 0) {
+		error = clk_get_freq(sc->pll, &freq);
+	}
 	if (error != 0) {
-		device_printf(sc->dev, "cannot read the audio PLL rate\n");
+		device_printf(sc->dev, "cannot set the audio PLL\n");
 		return (error);
 	}
-	/*
-	 * The audio PLL is shared with the analog codec, which sets it, so
-	 * it is taken as found and the sample rate follows from it.
-	 */
-	sc->rate = (freq + I2S_MOD_TO_BCLK * I2S_BCLK_PER_FRAME / 2) /
-	    (I2S_MOD_TO_BCLK * I2S_BCLK_PER_FRAME);
-	if (sc->rate < 32000 || sc->rate > 48000) {
-		device_printf(sc->dev,
-		    "audio PLL at %ju Hz gives no usable sample rate\n",
-		    (uintmax_t)freq);
+	/* A kernel that misprograms this PLL would play at the wrong pitch. */
+	if (freq != AWHA_PLL_HZ) {
+		device_printf(sc->dev, "the audio PLL runs at %ju Hz instead of "
+		    "%d Hz\n", (uintmax_t)freq, AWHA_PLL_HZ);
 		return (ENXIO);
 	}
+	/* Held, or the end of an analog sound could gate it under this one. */
+	error = clk_enable(sc->pll);
+	if (error != 0) {
+		device_printf(sc->dev, "cannot enable the audio PLL\n");
+		return (error);
+	}
+	sc->pll_on = true;
 
 	error = clk_enable(sc->bus_clk);
 	if (error != 0) {
@@ -1000,7 +982,7 @@ awha_attach(device_t dev)
 
 	sc->fmts[0] = SND_FORMAT(AFMT_S16_LE, 2, 0);
 	sc->fmts[1] = 0;
-	sc->caps = (struct pcmchan_caps){ sc->rate, sc->rate, sc->fmts, 0 };
+	sc->caps = (struct pcmchan_caps){ AWHA_RATE, AWHA_RATE, sc->fmts, 0 };
 
 	pcm_init(dev, sc);
 	pcm_setflags(dev, pcm_getflags(dev) | SD_F_MPSAFE);
@@ -1027,7 +1009,7 @@ awha_attach(device_t dev)
 	sc->registered = true;
 	awha_sysctl_init(sc);
 
-	device_printf(dev, "%u Hz, %s signaling\n", sc->rate,
+	device_printf(dev, "%d Hz, %s signaling\n", AWHA_RATE,
 	    awha_hdmi_mode(sc) ? "HDMI" : "DVI");
 	return (0);
 
@@ -1065,6 +1047,12 @@ awha_detach(device_t dev)
 	}
 	if (sc->bus_clk_on) {
 		clk_disable(sc->bus_clk);
+	}
+	if (sc->pll_on) {
+		clk_disable(sc->pll);
+	}
+	if (sc->pll != NULL) {
+		clk_release(sc->pll);
 	}
 	if (sc->i2s_rst != NULL) {
 		hwreset_release(sc->i2s_rst);
