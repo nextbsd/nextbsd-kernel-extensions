@@ -521,7 +521,8 @@ awha_sysctl_sink(SYSCTL_HANDLER_ARGS)
 	} else if (sink.channels == 0) {
 		sbuf_cat(&sb, "unknown");
 	} else {
-		sbuf_printf(&sb, "PCM, %u channels,%s%s%s Hz,%s%s%s bit",
+		sbuf_printf(&sb, "%sPCM, %u channels,%s%s%s Hz,%s%s%s bit",
+		    sink.forced ? "forced: " : "",
 		    sink.channels,
 		    (sink.rates & AW_HDMI_SND_RATE_32000) != 0 ? " 32000" : "",
 		    (sink.rates & AW_HDMI_SND_RATE_44100) != 0 ? " 44100" : "",
@@ -634,7 +635,7 @@ awha_sysctl_init(struct awha_softc *sc)
 	    "1 if a display that takes sound is connected");
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "sink",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
-	    awha_sysctl_sink, "A", "What the display says it can play");
+	    awha_sysctl_sink, "A", "What the display can play, from its EDID unless forced");
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "regs",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    awha_sysctl_regs, "A", "Audio related register values");

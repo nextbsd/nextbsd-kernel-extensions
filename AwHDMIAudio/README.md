@@ -20,6 +20,8 @@ only through the interface in `src/aw_hdmi_snd.h`. There are two attachments:
 
 **With the display driver** its DesignWare code sets up the audio side: HDMI or
 DVI signaling from the EDID, clock regeneration for the pixel clock, infoframe.
+For a monitor that plays sound although its EDID does not say so, set
+`hw.sun4i_kms.force_hdmi_audio=1`, see that driver's README.
 The kext has that repeated after every mode set. The display driver works
 without this kext, and either may load first.
 
@@ -77,7 +79,7 @@ the kext then says so and does not attach.
 | Name | Meaning |
 |---|---|
 | `dev.pcm.N.connected` | 1 while a display that takes sound is there (audiod reads this); without the display driver, while hot plug is detected |
-| `dev.pcm.N.sink` | what the display's EDID says it can play; `unknown` without the display driver |
+| `dev.pcm.N.sink` | what the display's EDID says it can play; `forced: ...` when only the display driver's `hw.sun4i_kms.force_hdmi_audio` says that it plays sound; `unknown` without the display driver |
 | `dev.pcm.N.hdmi_mode` | 1 HDMI signaling, 0 DVI (read and write); only without the display driver |
 | `dev.pcm.N.fifo_underruns` | times the I2S transmit FIFO ran empty |
 | `dev.pcm.N.regs` | audio related register values, for reports |
