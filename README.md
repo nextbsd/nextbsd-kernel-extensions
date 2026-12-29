@@ -75,9 +75,9 @@ directories are what gets edited. To add a kext, add a directory (or flip its ro
   kextd has it loaded at boot. Needs nextbsd/nextbsd-kernel#485 (swapon_path) and #486
   (IOResources matching), and kextd from nextbsd/nextbsd-userland#781.
 - **`AwHDMIAudio` is NextBSD's own code** (`AwHDMIAudio/src/`, see `AwHDMIAudio/README.md`): sound
-  over HDMI on the Allwinner A64, where U-Boot sets up the picture and no driver owns the HDMI
-  node. It drives the audio side of the DesignWare transmitter and the I2S2 controller behind it,
-  leaves video alone, and autoloads through the HDMI node's compatible string.
+  over HDMI on the Allwinner A64. It drives the I2S2 controller behind the HDMI transmitter and
+  attaches below the display driver, `AllwinnerDisplayKMS` in the graphics repo, or, when told to, to
+  the HDMI node itself while U-Boot's picture stays up.
 - **Every kext has something that loads it** (E21 kext loaders review, 2026-10-28). The kernel
   doesn't load modules by name, so a kext ships only if IOKit matching, another kext's
   `OSBundleLibraries`, or a planned userland loader brings it in: AutoFS through automount, the

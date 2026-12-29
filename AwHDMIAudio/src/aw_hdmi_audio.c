@@ -5,72 +5,39 @@
  */
 
 /*
- * Sound over HDMI on the Allwinner A64.
+ * Sound over HDMI on the Allwinner A64: the I2S2 controller and the pcm(4)
+ * device in front of it.
  *
- * The A64 has no display driver here: the firmware programs the display
- * engine, the timing controller and the DesignWare HDMI transmitter, and the
- * kernel draws into the framebuffer it left behind. This driver therefore
- * owns the HDMI node only for sound. It never writes video timing, PHY or
- * video clock registers; the picture stays the firmware's.
+ * I2S2 is wired to the HDMI transmitter inside the SoC and has no pins, so it
+ * serves no other purpose; its device tree node is disabled in every mainline
+ * device tree and there is no sound card node for it. Rather than depend on a
+ * device tree overlay, the driver takes the resources of that node itself and
+ * refuses to attach when the node is enabled, because another driver may then
+ * own the controller.
  *
- * Sound needs two blocks. The I2S2 controller is wired to the transmitter
- * inside the SoC and has no pins, so it serves no other purpose; its device
- * tree node is disabled in every mainline device tree and there is no sound
- * card node for it. Rather than depend on a device tree overlay, the driver
- * takes the resources of that node itself and refuses to attach when the
- * node is enabled, because another driver may then own the controller.
+ * The transmitter belongs to whoever drives the display, and is only reached
+ * through struct aw_hdmi_snd_ops. With the display driver loaded this is a
+ * child of its HDMI device (at the end of this file). On the firmware's
+ * picture aw_hdmi_firmware.c owns the transmitter.
  */
 
 #include <sys/param.h>
 #include <sys/systm.h>
-#include <sys/bus.h>
-#include <sys/kernel.h>
-#include <sys/lock.h>
 #include <sys/malloc.h>
 #include <sys/module.h>
-#include <sys/mutex.h>
-#include <sys/rman.h>
 #include <sys/sbuf.h>
 #include <sys/sysctl.h>
 
 #include <machine/bus.h>
 
+#include <dev/hdmi/dwc_hdmireg.h>
 #include <dev/ofw/ofw_bus.h>
 #include <dev/ofw/ofw_bus_subr.h>
-#include <dev/ofw/openfirm.h>
 
-#include <dev/clk/clk.h>
-#include <dev/hwreset/hwreset.h>
-#include <dev/hdmi/dwc_hdmireg.h>
-
-#ifdef HAVE_KERNEL_OPTION_HEADERS
-#include "opt_snd.h"
-#endif
-#include <dev/sound/pcm/sound.h>
+#include "aw_hdmi_audio.h"
 
 #include "clkdev_if.h"
 #include "mixer_if.h"
-
-/* DesignWare HDMI transmitter registers dwc_hdmireg.h does not name. */
-#define	AWHA_DESIGN_ID_13		0x13
-#define	AWHA_FC_AVICONF2_QUANT_MASK	0x0c
-#define	AWHA_FC_AVICONF2_QUANT_FULL	0x08
-#define	AWHA_FC_AUDICONF0_CC_2CH	0x10
-#define	AWHA_FC_AUDSV_2CH_VALID		0xee
-#define	AWHA_FC_AUDSCHNLS7		0x106e
-#define	 AWHA_CHNLS7_FS_48000		0x02
-#define	AWHA_FC_AUDSCHNLS8		0x106f
-#define	 AWHA_CHNLS8_WORDLEN_16		0x02
-#define	AWHA_AUD_CONF0_FIFO_RESET	0x80
-#define	AWHA_MC_SWRSTZ_I2S_RESET	0x08
-
-/* The PHY block also holds the address scrambler of the transmitter. */
-#define	AWHA_PHY_READ_EN		0x10
-#define	 AWHA_PHY_READ_EN_KEY		0x54524545
-#define	AWHA_PHY_UNSCRAMBLE		0x14
-#define	 AWHA_PHY_UNSCRAMBLE_KEY	0x42494e47
-#define	AWHA_PHY_STATUS			0x38
-#define	 AWHA_PHY_STATUS_HPD		(1 << 19)
 
 /* I2S/PCM controller of the H3 generation, transmit side. */
 #define	I2S_CTL			0x00
@@ -135,7 +102,7 @@
 #define	AWHA_I2S_COMPAT		"allwinner,sun50i-a64-i2s"
 #define	AWHA_PLL_AUDIO		"pll_audio"
 
-#define	AWHA_RID_PHY		1
+/* Clear of what the HDMI node itself and aw_hdmi_firmware.c use. */
 #define	AWHA_RID_I2S		2
 #define	AWHA_RID_I2S_IRQ	1
 
@@ -145,68 +112,16 @@
 #define	AWHA_BLK_MIN		512
 #define	AWHA_FRAME_BYTES	4
 
-struct awha_softc {
-	/* pcm(4) keeps its state at the start of the softc. */
-	struct snddev_info	info;
-	device_t		dev;
-	struct mtx		mtx;
-
-	struct resource		*hdmi_res;
-	struct resource		*phy_res;
-	struct resource		*i2s_res;
-	struct resource		*i2s_irq;
-	void			*i2s_ih;
-	device_t		ccu;
-	clk_t			bus_clk;
-	clk_t			pll;
-	hwreset_t		i2s_rst;
-	bool			mod_clk_on;
-	bool			bus_clk_on;
-	bool			pll_on;
-	bool			mixer_on;
-	bool			registered;
-
-	uint32_t		fmts[2];
-	struct pcmchan_caps	caps;
-
-	struct pcm_channel	*chan;
-	struct snd_dbuf		*buf;
-	uint32_t		bufsz;
-	uint32_t		ptr;
-	uint32_t		since_intr;
-	bool			running;
-	u_int			underruns;
-};
-
-static struct ofw_compat_data compat_data[] = {
-	{ "allwinner,sun50i-a64-dw-hdmi",	1 },
-	{ NULL,					0 }
-};
-
-/*
- * The firmware selects DVI signaling when it could not read the monitor's
- * EDID, and DVI carries no sound. Whether the monitor understands HDMI is
- * then unknown, so the switch is the owner's decision.
- */
-static int awha_force_hdmi = 0;
-TUNABLE_INT("hw.aw_hdmi_audio.force_hdmi", &awha_force_hdmi);
-
-#define	HDMI_RD(sc, reg)	bus_read_1((sc)->hdmi_res, (reg))
-#define	HDMI_WR(sc, reg, val)	bus_write_1((sc)->hdmi_res, (reg), (val))
-#define	PHY_RD(sc, reg)		bus_read_4((sc)->phy_res, (reg))
-#define	PHY_WR(sc, reg, val)	bus_write_4((sc)->phy_res, (reg), (val))
 #define	I2S_RD(sc, reg)		bus_read_4((sc)->i2s_res, (reg))
 #define	I2S_WR(sc, reg, val)	bus_write_4((sc)->i2s_res, (reg), (val))
 
-static int	awha_detach(device_t dev);
-
 /*
- * Resources of a node that has no device of its own are entered into this
- * device's resource list, so the bus hands them out and keeps track of them
- * like the device's own.
+ * Resources of a node that has no device of its own are entered into the
+ * resource list of the HDMI node's device, so the bus hands them out and keeps
+ * track of them like the device's own.
  */
-static int
-awha_adopt_resource(struct awha_softc *sc, phandle_t node, int type, int rid,
+int
+awha_adopt_resource(device_t dev, phandle_t node, int type, int rid,
     struct resource **res)
 {
 	struct resource_list rl;
@@ -222,9 +137,9 @@ awha_adopt_resource(struct awha_softc *sc, phandle_t node, int type, int rid,
 		    sizeof(scells)) <= 0) {
 			return (ENXIO);
 		}
-		error = ofw_bus_reg_to_rl(sc->dev, node, acells, scells, &rl);
+		error = ofw_bus_reg_to_rl(dev, node, acells, scells, &rl);
 	} else {
-		error = ofw_bus_intr_to_rl(sc->dev, node, &rl, NULL);
+		error = ofw_bus_intr_to_rl(dev, node, &rl, NULL);
 	}
 	if (error != 0) {
 		resource_list_free(&rl);
@@ -235,118 +150,26 @@ awha_adopt_resource(struct awha_softc *sc, phandle_t node, int type, int rid,
 		resource_list_free(&rl);
 		return (ENXIO);
 	}
-	error = bus_set_resource(sc->dev, type, rid, rle->start, rle->count);
+	error = bus_set_resource(dev, type, rid, rle->start, rle->count);
 	resource_list_free(&rl);
 	if (error != 0) {
 		return (error);
 	}
-	*res = bus_alloc_resource_any(sc->dev, type, &rid,
+	*res = bus_alloc_resource_any(dev, type, &rid,
 	    type == SYS_RES_MEMORY ? RF_ACTIVE : RF_ACTIVE | RF_SHAREABLE);
 	if (*res == NULL) {
+		bus_delete_resource(dev, type, rid);
 		return (ENXIO);
 	}
 	return (0);
 }
 
-static bool
-awha_hdmi_mode(struct awha_softc *sc)
+void
+awha_release_resource(device_t dev, int type, int rid, struct resource *res)
 {
 
-	return ((HDMI_RD(sc, HDMI_FC_INVIDCONF) &
-	    HDMI_FC_INVIDCONF_DVI_MODEZ_HDMI_MODE) != 0);
-}
-
-static void
-awha_hdmi_set_mode(struct awha_softc *sc, bool hdmi)
-{
-	uint8_t val;
-	int i;
-
-	if (hdmi) {
-		/*
-		 * The framebuffer is full range RGB. Without this a sink
-		 * assumes limited range for a television mode once it sees
-		 * HDMI signaling and crushes black and white.
-		 */
-		val = HDMI_RD(sc, HDMI_FC_AVICONF2);
-		val &= ~AWHA_FC_AVICONF2_QUANT_MASK;
-		val |= AWHA_FC_AVICONF2_QUANT_FULL;
-		HDMI_WR(sc, HDMI_FC_AVICONF2, val);
-	}
-
-	val = HDMI_RD(sc, HDMI_FC_INVIDCONF);
-	val &= ~HDMI_FC_INVIDCONF_DVI_MODEZ_HDMI_MODE;
-	if (hdmi) {
-		val |= HDMI_FC_INVIDCONF_DVI_MODEZ_HDMI_MODE;
-	}
-	HDMI_WR(sc, HDMI_FC_INVIDCONF, val);
-
-	/*
-	 * The frame composer of this core generation can stall after a
-	 * change of FC_INVIDCONF; a TMDS soft reset followed by rewriting
-	 * the register is the documented way out, as in dwc_hdmi(4).
-	 */
-	HDMI_WR(sc, HDMI_MC_SWRSTZ, (uint8_t)~HDMI_MC_SWRSTZ_TMDSSWRST_REQ);
-	for (i = 0; i < 4; i++) {
-		HDMI_WR(sc, HDMI_FC_INVIDCONF, val);
-	}
-}
-
-static void
-awha_hdmi_audio_setup(struct awha_softc *sc)
-{
-	uint32_t n;
-	uint8_t val;
-
-	/* The resets below only act on a clocked audio block. */
-	val = HDMI_RD(sc, HDMI_MC_CLKDIS);
-	val &= ~HDMI_MC_CLKDIS_AUDCLK_DISABLE;
-	HDMI_WR(sc, HDMI_MC_CLKDIS, val);
-
-	/* A stale FIFO would shift the channels against the new format. */
-	HDMI_WR(sc, HDMI_AUD_CONF0, AWHA_AUD_CONF0_FIFO_RESET);
-	HDMI_WR(sc, HDMI_MC_SWRSTZ, (uint8_t)~AWHA_MC_SWRSTZ_I2S_RESET);
-
-	HDMI_WR(sc, HDMI_AUD_CONF0,
-	    HDMI_AUD_CONF0_INTERFACE_IIS | HDMI_AUD_CONF0_I2SINEN_CH2);
-	HDMI_WR(sc, HDMI_AUD_CONF1,
-	    HDMI_AUD_CONF1_DATAMODE_IIS | HDMI_AUD_CONF1_DATWIDTH_16BIT);
-	HDMI_WR(sc, HDMI_AUD_CONF2, 0);
-	HDMI_WR(sc, HDMI_AUD_INPUTCLKFS, HDMI_AUD_INPUTCLKFS_64);
-
-	/*
-	 * N is the value HDMI recommends, 128 * fs / 1000. CTS is left to
-	 * the transmitter, which measures it: the audio and the pixel clock
-	 * come from different PLLs, so no fixed CTS would be right.
-	 */
-	n = 128 * AWHA_RATE / 1000;
-	HDMI_WR(sc, HDMI_AUD_N3, 0);
-	HDMI_WR(sc, HDMI_AUD_CTS3, 0);
-	HDMI_WR(sc, HDMI_AUD_CTS2, 0);
-	HDMI_WR(sc, HDMI_AUD_CTS1, 0);
-	HDMI_WR(sc, HDMI_AUD_N3, (n >> 16) & 0x0f);
-	HDMI_WR(sc, HDMI_AUD_N2, (n >> 8) & 0xff);
-	HDMI_WR(sc, HDMI_AUD_N1, n & 0xff);
-
-	/* Audio infoframe: two channels, everything else per the stream. */
-	HDMI_WR(sc, HDMI_FC_AUDICONF0, AWHA_FC_AUDICONF0_CC_2CH);
-	HDMI_WR(sc, HDMI_FC_AUDICONF1, 0);
-	HDMI_WR(sc, HDMI_FC_AUDICONF2, 0);
-	HDMI_WR(sc, HDMI_FC_AUDICONF3, 0);
-	HDMI_WR(sc, HDMI_FC_AUDSCONF, 0);
-	HDMI_WR(sc, HDMI_FC_AUDSV, AWHA_FC_AUDSV_2CH_VALID);
-	HDMI_WR(sc, AWHA_FC_AUDSCHNLS7, AWHA_CHNLS7_FS_48000);
-	HDMI_WR(sc, AWHA_FC_AUDSCHNLS8, AWHA_CHNLS8_WORDLEN_16);
-}
-
-static void
-awha_hdmi_audio_off(struct awha_softc *sc)
-{
-	uint8_t val;
-
-	val = HDMI_RD(sc, HDMI_MC_CLKDIS);
-	val |= HDMI_MC_CLKDIS_AUDCLK_DISABLE;
-	HDMI_WR(sc, HDMI_MC_CLKDIS, val);
+	bus_release_resource(dev, type, rid, res);
+	bus_delete_resource(dev, type, rid);
 }
 
 static void
@@ -640,44 +463,82 @@ static kobj_method_t awha_mixer_methods[] = {
 MIXER_DECLARE(awha_mixer);
 
 /*
+ * The transmitter's audio side is set up at attach and after every mode set,
+ * and stays on between sounds like the I2S clocks. It takes sleepable locks,
+ * and mode sets report from inside the display driver's own, hence the task.
+ */
+static void
+awha_start_task(void *arg, int pending __unused)
+{
+	struct awha_softc *sc;
+	int error;
+
+	sc = arg;
+	error = sc->ops->start(sc->hdmi, AWHA_RATE);
+	if (error != 0) {
+		device_printf(sc->dev, "the HDMI transmitter refused sound: "
+		    "%d\n", error);
+	}
+}
+
+static void
+awha_display_changed(void *arg)
+{
+	struct awha_softc *sc;
+
+	sc = arg;
+	taskqueue_enqueue(taskqueue_thread, &sc->start_task);
+}
+
+/*
  * Sysctl interface
  */
 
 static int
-awha_sysctl_hdmi_mode(SYSCTL_HANDLER_ARGS)
-{
-	struct awha_softc *sc;
-	int error, mode;
-
-	sc = arg1;
-	mode = awha_hdmi_mode(sc) ? 1 : 0;
-	error = sysctl_handle_int(oidp, &mode, 0, req);
-	if (error != 0 || req->newptr == NULL) {
-		return (error);
-	}
-	if (mode != 0 && mode != 1) {
-		return (EINVAL);
-	}
-	if ((mode == 1) != awha_hdmi_mode(sc)) {
-		awha_hdmi_set_mode(sc, mode == 1);
-	}
-	return (0);
-}
-
-static int
 awha_sysctl_connected(SYSCTL_HANDLER_ARGS)
 {
+	struct aw_hdmi_snd_sink sink;
 	struct awha_softc *sc;
 	int connected;
 
 	sc = arg1;
-	connected = (PHY_RD(sc, AWHA_PHY_STATUS) & AWHA_PHY_STATUS_HPD) != 0;
+	connected = sc->ops->sink(sc->hdmi, &sink) ? 1 : 0;
 	return (sysctl_handle_int(oidp, &connected, 0, req));
 }
 
+static int
+awha_sysctl_sink(SYSCTL_HANDLER_ARGS)
+{
+	struct aw_hdmi_snd_sink sink;
+	struct awha_softc *sc;
+	struct sbuf sb;
+	int error;
+
+	sc = arg1;
+	sbuf_new_for_sysctl(&sb, NULL, 128, req);
+	if (!sc->ops->sink(sc->hdmi, &sink)) {
+		sbuf_cat(&sb, "none");
+	} else if (sink.channels == 0) {
+		sbuf_cat(&sb, "unknown");
+	} else {
+		sbuf_printf(&sb, "PCM, %u channels,%s%s%s Hz,%s%s%s bit",
+		    sink.channels,
+		    (sink.rates & AW_HDMI_SND_RATE_32000) != 0 ? " 32000" : "",
+		    (sink.rates & AW_HDMI_SND_RATE_44100) != 0 ? " 44100" : "",
+		    (sink.rates & AW_HDMI_SND_RATE_48000) != 0 ? " 48000" : "",
+		    (sink.widths & AW_HDMI_SND_WIDTH_16) != 0 ? " 16" : "",
+		    (sink.widths & AW_HDMI_SND_WIDTH_20) != 0 ? " 20" : "",
+		    (sink.widths & AW_HDMI_SND_WIDTH_24) != 0 ? " 24" : "");
+	}
+	error = sbuf_finish(&sb);
+	sbuf_delete(&sb);
+	return (error);
+}
+
+/* 0x106e and 0x106f have no name in dwc_hdmireg.h. */
 static const struct {
 	const char	*name;
-	bus_size_t	reg;
+	uint32_t	reg;
 } awha_hdmi_regs[] = {
 	{ "design_id",		HDMI_DESIGN_ID },
 	{ "revision_id",	HDMI_REVISION_ID },
@@ -696,8 +557,8 @@ static const struct {
 	{ "fc_audiconf3",	HDMI_FC_AUDICONF3 },
 	{ "fc_audsconf",	HDMI_FC_AUDSCONF },
 	{ "fc_audsv",		HDMI_FC_AUDSV },
-	{ "fc_audschnls7",	AWHA_FC_AUDSCHNLS7 },
-	{ "fc_audschnls8",	AWHA_FC_AUDSCHNLS8 },
+	{ "fc_audschnls7",	0x106e },
+	{ "fc_audschnls8",	0x106f },
 	{ "fc_datauto3",	HDMI_FC_DATAUTO3 },
 	{ "aud_conf0",		HDMI_AUD_CONF0 },
 	{ "aud_conf1",		HDMI_AUD_CONF1 },
@@ -743,9 +604,8 @@ awha_sysctl_regs(SYSCTL_HANDLER_ARGS)
 	sbuf_new_for_sysctl(&sb, NULL, 1024, req);
 	for (i = 0; i < nitems(awha_hdmi_regs); i++) {
 		sbuf_printf(&sb, "%s=0x%02x ", awha_hdmi_regs[i].name,
-		    HDMI_RD(sc, awha_hdmi_regs[i].reg));
+		    sc->ops->read(sc->hdmi, awha_hdmi_regs[i].reg));
 	}
-	sbuf_printf(&sb, "phy_status=0x%08x ", PHY_RD(sc, AWHA_PHY_STATUS));
 	for (i = 0; i < nitems(awha_i2s_regs); i++) {
 		sbuf_printf(&sb, "%s=0x%08x ", awha_i2s_regs[i].name,
 		    I2S_RD(sc, awha_i2s_regs[i].reg));
@@ -768,13 +628,13 @@ awha_sysctl_init(struct awha_softc *sc)
 	ctx = device_get_sysctl_ctx(sc->dev);
 	children = SYSCTL_CHILDREN(device_get_sysctl_tree(sc->dev));
 
-	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "hdmi_mode",
-	    CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_MPSAFE, sc, 0,
-	    awha_sysctl_hdmi_mode, "I",
-	    "Signaling: 1 HDMI (carries sound), 0 DVI");
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "connected",
 	    CTLTYPE_INT | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
-	    awha_sysctl_connected, "I", "A sink asserts hot plug detect");
+	    awha_sysctl_connected, "I",
+	    "1 if a display that takes sound is connected");
+	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "sink",
+	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
+	    awha_sysctl_sink, "A", "What the display says it can play");
 	SYSCTL_ADD_PROC(ctx, children, OID_AUTO, "regs",
 	    CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_MPSAFE, sc, 0,
 	    awha_sysctl_regs, "A", "Audio related register values");
@@ -787,34 +647,33 @@ awha_sysctl_init(struct awha_softc *sc)
  */
 
 static int
-awha_probe(device_t dev)
+awha_attach_i2s(struct awha_softc *sc)
 {
-
-	if (!ofw_bus_status_okay(dev)) {
-		return (ENXIO);
-	}
-	if (ofw_bus_search_compatible(dev, compat_data)->ocd_data == 0) {
-		return (ENXIO);
-	}
-	device_set_desc(dev, "Allwinner A64 HDMI");
-	return (BUS_PROBE_DEFAULT);
-}
-
-static int
-awha_attach_i2s(struct awha_softc *sc, phandle_t i2s)
-{
+	phandle_t i2s;
 	pcell_t *clocks;
 	uint64_t freq;
 	int error, ncells;
 
-	error = awha_adopt_resource(sc, i2s, SYS_RES_MEMORY, AWHA_RID_I2S,
-	    &sc->i2s_res);
+	i2s = OF_finddevice(AWHA_I2S_PATH);
+	if (i2s == (phandle_t)-1 ||
+	    !ofw_bus_node_is_compatible(i2s, AWHA_I2S_COMPAT)) {
+		device_printf(sc->dev, "no I2S2 node at %s\n", AWHA_I2S_PATH);
+		return (ENXIO);
+	}
+	if (ofw_bus_node_status_okay(i2s)) {
+		device_printf(sc->dev, "I2S2 is enabled in the device tree and "
+		    "belongs to another driver\n");
+		return (EBUSY);
+	}
+
+	error = awha_adopt_resource(sc->res_dev, i2s, SYS_RES_MEMORY,
+	    AWHA_RID_I2S, &sc->i2s_res);
 	if (error != 0) {
 		device_printf(sc->dev, "cannot map the I2S2 registers\n");
 		return (error);
 	}
-	error = awha_adopt_resource(sc, i2s, SYS_RES_IRQ, AWHA_RID_I2S_IRQ,
-	    &sc->i2s_irq);
+	error = awha_adopt_resource(sc->res_dev, i2s, SYS_RES_IRQ,
+	    AWHA_RID_I2S_IRQ, &sc->i2s_irq);
 	if (error != 0) {
 		device_printf(sc->dev, "cannot get the I2S2 interrupt\n");
 		return (error);
@@ -884,7 +743,7 @@ awha_attach_i2s(struct awha_softc *sc, phandle_t i2s)
 	awha_i2s_mod_clock(sc, true);
 	awha_i2s_setup(sc);
 
-	error = bus_setup_intr(sc->dev, sc->i2s_irq,
+	error = bus_setup_intr(sc->res_dev, sc->i2s_irq,
 	    INTR_TYPE_AV | INTR_MPSAFE, NULL, awha_i2s_intr, sc, &sc->i2s_ih);
 	if (error != 0) {
 		device_printf(sc->dev, "cannot set up the I2S2 interrupt\n");
@@ -893,92 +752,32 @@ awha_attach_i2s(struct awha_softc *sc, phandle_t i2s)
 	return (0);
 }
 
-static int
-awha_attach(device_t dev)
+int
+awha_attach_common(struct awha_softc *sc, device_t dev, device_t res_dev,
+    const struct aw_hdmi_snd_ops *ops, void *hdmi)
 {
-	struct awha_softc *sc;
 	char status[SND_STATUSLEN];
-	phandle_t node, phy, i2s;
-	pcell_t xref;
-	int error, rid;
+	int error;
 
-	sc = device_get_softc(dev);
 	sc->dev = dev;
-	node = ofw_bus_get_node(dev);
+	sc->res_dev = res_dev;
+	sc->ops = ops;
+	sc->hdmi = hdmi;
 	mtx_init(&sc->mtx, device_get_nameunit(dev), "aw_hdmi_audio",
 	    MTX_DEF);
+	TASK_INIT(&sc->start_task, 0, awha_start_task, sc);
 
-	rid = 0;
-	sc->hdmi_res = bus_alloc_resource_any(dev, SYS_RES_MEMORY, &rid,
-	    RF_ACTIVE);
-	if (sc->hdmi_res == NULL) {
-		device_printf(dev, "cannot map the HDMI registers\n");
-		error = ENXIO;
-		goto fail;
-	}
-
-	if (OF_getencprop(node, "phys", &xref, sizeof(xref)) <= 0) {
-		device_printf(dev, "HDMI node names no PHY\n");
-		error = ENXIO;
-		goto fail;
-	}
-	phy = OF_node_from_xref(xref);
-	error = awha_adopt_resource(sc, phy, SYS_RES_MEMORY, AWHA_RID_PHY,
-	    &sc->phy_res);
-	if (error != 0) {
-		device_printf(dev, "cannot map the PHY registers\n");
-		goto fail;
-	}
-
-	i2s = OF_finddevice(AWHA_I2S_PATH);
-	if (i2s == (phandle_t)-1 ||
-	    !ofw_bus_node_is_compatible(i2s, AWHA_I2S_COMPAT)) {
-		device_printf(dev, "no I2S2 node at %s\n", AWHA_I2S_PATH);
-		error = ENXIO;
-		goto fail;
-	}
-	if (ofw_bus_node_status_okay(i2s)) {
-		device_printf(dev,
-		    "I2S2 is enabled in the device tree and belongs to "
-		    "another driver\n");
-		error = EBUSY;
-		goto fail;
-	}
-
-	/*
-	 * The firmware scrambles the register addresses of the transmitter
-	 * again before it starts the kernel; the standard DesignWare layout
-	 * appears only after this key is written.
-	 */
-	PHY_WR(sc, AWHA_PHY_READ_EN, AWHA_PHY_READ_EN_KEY);
-	PHY_WR(sc, AWHA_PHY_UNSCRAMBLE, AWHA_PHY_UNSCRAMBLE_KEY);
-	if (HDMI_RD(sc, HDMI_DESIGN_ID) != AWHA_DESIGN_ID_13) {
-		device_printf(dev, "unexpected HDMI transmitter id 0x%02x\n",
-		    HDMI_RD(sc, HDMI_DESIGN_ID));
-		error = ENXIO;
-		goto fail;
-	}
-	if ((HDMI_RD(sc, HDMI_MC_CLKDIS) & HDMI_MC_CLKDIS_TMDSCLK_DISABLE) !=
-	    0) {
-		device_printf(dev, "the firmware left the display off\n");
-		error = ENXIO;
-		goto fail;
-	}
-
-	error = awha_attach_i2s(sc, i2s);
+	error = awha_attach_i2s(sc);
 	if (error != 0) {
 		goto fail;
 	}
-	awha_hdmi_audio_setup(sc);
-	if (!awha_hdmi_mode(sc)) {
-		if (awha_force_hdmi != 0) {
-			awha_hdmi_set_mode(sc, true);
-		} else {
-			device_printf(dev, "the firmware selected DVI "
-			    "signaling: no sound until dev.pcm.%d.hdmi_mode "
-			    "is set to 1\n", device_get_unit(dev));
-		}
+	error = ops->start(hdmi, AWHA_RATE);
+	if (error != 0) {
+		device_printf(dev, "the HDMI transmitter refused sound: %d\n",
+		    error);
+		goto fail;
 	}
+	sc->started = true;
 
 	sc->fmts[0] = SND_FORMAT(AFMT_S16_LE, 2, 0);
 	sc->fmts[1] = 0;
@@ -1008,41 +807,40 @@ awha_attach(device_t dev)
 	}
 	sc->registered = true;
 	awha_sysctl_init(sc);
-
-	device_printf(dev, "%d Hz, %s signaling\n", AWHA_RATE,
-	    awha_hdmi_mode(sc) ? "HDMI" : "DVI");
+	ops->hook(hdmi, awha_display_changed, sc);
 	return (0);
 
 fail:
-	awha_detach(dev);
+	awha_detach_common(sc);
 	return (error);
 }
 
-static int
-awha_detach(device_t dev)
+int
+awha_detach_common(struct awha_softc *sc)
 {
-	struct awha_softc *sc;
 	int error;
 
-	sc = device_get_softc(dev);
-
 	if (sc->registered) {
-		error = pcm_unregister(dev);
+		error = pcm_unregister(sc->dev);
 		if (error != 0) {
 			return (error);
 		}
 		sc->registered = false;
 	} else if (sc->mixer_on) {
 		/* pcm_unregister() takes the mixer down only once registered. */
-		mixer_uninit(dev);
+		mixer_uninit(sc->dev);
+	}
+	sc->ops->hook(sc->hdmi, NULL, NULL);
+	taskqueue_drain(taskqueue_thread, &sc->start_task);
+	if (sc->started) {
+		sc->ops->stop(sc->hdmi);
 	}
 	if (sc->i2s_ih != NULL) {
-		bus_teardown_intr(dev, sc->i2s_irq, sc->i2s_ih);
+		bus_teardown_intr(sc->res_dev, sc->i2s_irq, sc->i2s_ih);
 	}
 	if (sc->mod_clk_on) {
 		I2S_WR(sc, I2S_INT, 0);
 		I2S_WR(sc, I2S_CTL, 0);
-		awha_hdmi_audio_off(sc);
 		awha_i2s_mod_clock(sc, false);
 	}
 	if (sc->bus_clk_on) {
@@ -1061,41 +859,73 @@ awha_detach(device_t dev)
 		clk_release(sc->bus_clk);
 	}
 	if (sc->i2s_irq != NULL) {
-		bus_release_resource(dev, SYS_RES_IRQ, AWHA_RID_I2S_IRQ,
-		    sc->i2s_irq);
-		bus_delete_resource(dev, SYS_RES_IRQ, AWHA_RID_I2S_IRQ);
+		awha_release_resource(sc->res_dev, SYS_RES_IRQ,
+		    AWHA_RID_I2S_IRQ, sc->i2s_irq);
 	}
 	if (sc->i2s_res != NULL) {
-		bus_release_resource(dev, SYS_RES_MEMORY, AWHA_RID_I2S,
-		    sc->i2s_res);
-		bus_delete_resource(dev, SYS_RES_MEMORY, AWHA_RID_I2S);
-	}
-	if (sc->phy_res != NULL) {
-		bus_release_resource(dev, SYS_RES_MEMORY, AWHA_RID_PHY,
-		    sc->phy_res);
-		bus_delete_resource(dev, SYS_RES_MEMORY, AWHA_RID_PHY);
-	}
-	if (sc->hdmi_res != NULL) {
-		bus_release_resource(dev, SYS_RES_MEMORY, 0, sc->hdmi_res);
+		awha_release_resource(sc->res_dev, SYS_RES_MEMORY,
+		    AWHA_RID_I2S, sc->i2s_res);
 	}
 	mtx_destroy(&sc->mtx);
 	return (0);
 }
 
-static device_method_t awha_methods[] = {
-	DEVMETHOD(device_probe,		awha_probe),
-	DEVMETHOD(device_attach,	awha_attach),
-	DEVMETHOD(device_detach,	awha_detach),
+/*
+ * Attachment below the HDMI device of the display driver
+ * (AllwinnerDisplayKMS). That one owns the transmitter and knows the monitor's
+ * EDID and the mode, so signaling, clock regeneration and infoframes are its
+ * business.
+ */
+
+static int
+awha_kms_probe(device_t dev)
+{
+	const struct aw_hdmi_snd_args *args;
+
+	args = device_get_ivars(dev);
+	if (args == NULL || args->magic != AW_HDMI_SND_MAGIC) {
+		return (ENXIO);
+	}
+	if (args->version != AW_HDMI_SND_VERSION) {
+		device_printf(dev, "AllwinnerDisplayKMS has sound interface "
+		    "version %u, this kext needs %u\n", args->version,
+		    AW_HDMI_SND_VERSION);
+		return (ENXIO);
+	}
+	device_set_desc(dev, "Allwinner A64 HDMI");
+	return (BUS_PROBE_DEFAULT);
+}
+
+static int
+awha_kms_attach(device_t dev)
+{
+	const struct aw_hdmi_snd_args *args;
+
+	args = device_get_ivars(dev);
+	return (awha_attach_common(device_get_softc(dev), dev,
+	    device_get_parent(dev), args->ops, args->hdmi));
+}
+
+static int
+awha_kms_detach(device_t dev)
+{
+
+	return (awha_detach_common(device_get_softc(dev)));
+}
+
+static device_method_t awha_kms_methods[] = {
+	DEVMETHOD(device_probe,		awha_kms_probe),
+	DEVMETHOD(device_attach,	awha_kms_attach),
+	DEVMETHOD(device_detach,	awha_kms_detach),
 	DEVMETHOD_END
 };
 
-static driver_t awha_driver = {
+static driver_t awha_kms_driver = {
 	"pcm",
-	awha_methods,
+	awha_kms_methods,
 	sizeof(struct awha_softc),
 };
 
-DRIVER_MODULE(aw_hdmi_audio, simplebus, awha_driver, NULL, NULL);
+DRIVER_MODULE(aw_hdmi_audio_kms, sun8i_dw_hdmi, awha_kms_driver, NULL, NULL);
 MODULE_DEPEND(aw_hdmi_audio, sound, SOUND_MINVER, SOUND_PREFVER, SOUND_MAXVER);
 MODULE_VERSION(aw_hdmi_audio, 1);
-SIMPLEBUS_PNP_INFO(compat_data);

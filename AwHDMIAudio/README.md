@@ -4,19 +4,37 @@ Sound over HDMI on the Allwinner A64 (Pine A64 and relatives).
 
 ## What it drives
 
-There is no display driver for the A64: U-Boot programs the display engine, the
-timing controller and the DesignWare HDMI transmitter, and the kernel draws into
-the framebuffer U-Boot leaves behind. Nothing owns the HDMI node
-(`allwinner,sun50i-a64-dw-hdmi`), so this kext attaches to it, for sound only:
+- The I2S2 controller, which is wired to the HDMI transmitter inside the SoC and
+  has no pins: bus clock, reset, module clock, 16 bit stereo out of a FIFO
+  filled from its interrupt.
+- A play-only `pcm` named "Allwinner A64 HDMI" with a software volume in front
+  of it.
 
-- the audio side of the transmitter: audio clock, I2S input, N with measured
-  CTS, audio infoframe, channel status;
-- the I2S2 controller, which is wired to the transmitter inside the SoC and has
-  no pins: bus clock, reset, module clock, 16 bit stereo out of a FIFO filled
-  from its interrupt.
+The transmitter belongs to whoever drives the display, so the kext reaches it
+only through the interface in `src/aw_hdmi_snd.h`. There are two attachments:
 
-It never writes video timing, PHY or video clock registers. The sound device is
-a play-only `pcm` named "Allwinner A64 HDMI" with a software volume.
+| Owner of the transmitter | Attachment | Needs |
+|---|---|---|
+| the display driver, `AllwinnerDisplayKMS.kext` | child of its `sun8i_dw_hdmi` device | nothing |
+| nobody, the picture is U-Boot's | the HDMI node itself (`src/aw_hdmi_firmware.c`) | `hw.aw_hdmi_audio.standalone=1` |
+
+**With the display driver** its DesignWare code sets up the audio side: HDMI or
+DVI signaling from the EDID, clock regeneration for the pixel clock, infoframe.
+The kext has that repeated after every mode set. The display driver works
+without this kext, and either may load first.
+
+**Without it** the kext drives the audio side of the transmitter itself and
+never writes video timing, PHY or video clock registers.
+
+Both drivers want the same node and kextd loads kexts in no particular order.
+So the kext takes the node only when `hw.aw_hdmi_audio.standalone=1` says that
+no display driver will come; otherwise it prints one line and waits. If the
+display driver is loaded all the same, it says who holds the transmitter and
+does not start.
+
+`aw_hdmi_snd.h` is also in nextbsd-kernel-extensions-graphics
+(`graphics/sun4i_kms/`). Change both copies together and raise
+`AW_HDMI_SND_VERSION`; kexts with different versions refuse each other.
 
 ## Why it does not use the device tree's I2S2 node and a sound card node
 
@@ -33,7 +51,7 @@ that node is enabled, because another driver may then own the controller. The
 module clock gate is set through the clock device's register interface until
 the clock driver knows `CLK_I2S2`.
 
-## HDMI or DVI signaling
+## HDMI or DVI signaling without the display driver
 
 Sound exists only with HDMI signaling. U-Boot selects DVI when it could not
 read the monitor's EDID. Whether the monitor understands HDMI is then unknown,
@@ -58,7 +76,8 @@ the kext then says so and does not attach.
 
 | Name | Meaning |
 |---|---|
-| `dev.pcm.N.hdmi_mode` | 1 HDMI signaling, 0 DVI (read and write) |
-| `dev.pcm.N.connected` | a sink asserts hot plug detect (audiod reads this) |
+| `dev.pcm.N.connected` | 1 while a display that takes sound is there (audiod reads this); without the display driver, while hot plug is detected |
+| `dev.pcm.N.sink` | what the display's EDID says it can play; `unknown` without the display driver |
+| `dev.pcm.N.hdmi_mode` | 1 HDMI signaling, 0 DVI (read and write); only without the display driver |
 | `dev.pcm.N.fifo_underruns` | times the I2S transmit FIFO ran empty |
 | `dev.pcm.N.regs` | audio related register values, for reports |
