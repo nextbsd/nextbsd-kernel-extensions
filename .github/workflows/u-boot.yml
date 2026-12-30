@@ -74,13 +74,49 @@ jobs:
             ${{ runner.temp }}/u-boot-probe-out/BUILDINFO
           if-no-files-found: error
 
+  # Allwinner arm64 boards: SPL + TF-A + U-Boot for the 8 KiB offset of the SD
+  # card and the boot script (u-boot/sunxi/README.md). U-Boot is the only part
+  # that differs per board.
+  sunxi:
+    name: build U-Boot (${{ matrix.board }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - board: pine64_plus
+            plat: sun50i_a64
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install the aarch64 cross toolchain and U-Boot's host tools
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            gcc-aarch64-linux-gnu make bc bison flex \
+            libssl-dev libgnutls28-dev uuid-dev \
+            python3 python3-dev python3-setuptools python3-pyelftools swig \
+            device-tree-compiler
+          aarch64-linux-gnu-gcc --version | head -1
+
+      - name: Build
+        run: sh u-boot/build-u-boot-sunxi.sh "${{ matrix.board }}" "${{ matrix.plat }}" "$RUNNER_TEMP/sunxi-work" "$RUNNER_TEMP/sunxi-out"
+
+      - name: Upload the boot loader
+        uses: actions/upload-artifact@v4
+        with:
+          name: u-boot-sunxi-${{ matrix.board }}
+          path: ${{ runner.temp }}/sunxi-out/
+          if-no-files-found: error
+
   # On main, publish u-boot.bin for nextbsd-pkg and the nextbsd image build
   # (#41). Its own release, not the kexts' `continuous`: build.yml rewrites
   # that release's notes on every publish. The asset names are stable, so
   # each publish replaces the last.
   publish:
     name: publish-u-boot
-    needs: build
+    needs: [build, sunxi]
     if: (github.ref == 'refs/heads/main' || (github.ref == 'refs/heads/beta' && github.event_name == 'workflow_dispatch')) && github.event_name != 'pull_request'
     runs-on: ubuntu-24.04
     permissions:
@@ -92,11 +128,23 @@ jobs:
           name: u-boot-rpi5
           path: out
 
+      - name: Download the Allwinner boot loaders
+        uses: actions/download-artifact@v4
+        with:
+          pattern: u-boot-sunxi-*
+          merge-multiple: true
+          path: out
+
       - name: Check it
         run: |
           ls -l out
           test -s out/u-boot.bin && test -s out/BUILDINFO
           ( cd out && sha256sum u-boot.bin > u-boot.bin.sha256 && cat u-boot.bin.sha256 )
+          test -s out/boot-sunxi.scr
+          for f in out/u-boot-sunxi-*.bin; do
+            test -s "$f" && test -s "${f%.bin}-trial.img"
+            ( cd out && sha256sum "$(basename "$f")" > "$(basename "$f").sha256" && cat "$(basename "$f").sha256" )
+          done
 
       - name: Publish to release
         uses: softprops/action-gh-release@v2
@@ -111,6 +159,10 @@ jobs:
             (`kernel=u-boot.bin`). Sources and patches are pinned in `u-boot/SOURCES`;
             `BUILDINFO` records them.
 
+            `u-boot-sunxi-<board>.bin` is the boot loader of an Allwinner arm64 board (SPL,
+            TF-A and U-Boot, written 8 KiB into the SD card), `boot-sunxi.scr` its boot
+            script; see `u-boot/sunxi/README.md`.
+
             Build log: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
             Commit: ${{ github.sha }}
           prerelease: true
@@ -120,3 +172,8 @@ jobs:
             out/u-boot.bin
             out/u-boot.bin.sha256
             out/BUILDINFO
+            out/u-boot-sunxi-*.bin
+            out/u-boot-sunxi-*.bin.sha256
+            out/u-boot-sunxi-*-trial.img
+            out/boot-sunxi.scr
+            out/BUILDINFO-sunxi-*

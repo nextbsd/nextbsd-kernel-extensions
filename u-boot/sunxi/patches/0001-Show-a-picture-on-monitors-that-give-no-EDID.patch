@@ -1,0 +1,68 @@
+From 3c942149d27d30016cfd0f52d01a1b56ee3ea668 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:49:59 +0100
+Subject: [PATCH 1/7] Show a picture on monitors that give no EDID
+
+On the Pine A64+ a monitor that sleeps until it gets a signal did not answer on DDC, so U-Boot left HDMI off and the operating system got no framebuffer to draw on. The screen now comes up and the simplefb node is passed on, because sunxi_de2_init drives CEA 1920x1080@60 in DVI mode when the HDMI display returns no timing. The driver's debug messages stay enabled and its two failure paths print their error code, since the serial log is the only way to see why a board has no picture. The earlier debugging aid that dumped the EDID bytes is not part of this branch, as it put the monitor's identification into every serial log.
+---
+ drivers/video/sunxi/sunxi_de2.c | 29 +++++++++++++++++++++++++++--
+ 1 file changed, 27 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/video/sunxi/sunxi_de2.c b/drivers/video/sunxi/sunxi_de2.c
+index ab36ee15..4e037707 100644
+--- a/drivers/video/sunxi/sunxi_de2.c
++++ b/drivers/video/sunxi/sunxi_de2.c
+@@ -5,6 +5,11 @@
+  * (C) Copyright 2017 Jernej Skrabec <jernej.skrabec@siol.net>
+  */
+ 
++/*
++ * Which display was tried and why it was passed over is the first thing asked
++ * when a board shows no picture, so the driver says it on the console.
++ */
++#define DEBUG
+ #include <display.h>
+ #include <dm.h>
+ #include <edid.h>
+@@ -196,8 +201,28 @@ static int sunxi_de2_init(struct udevice *dev, ulong fbbase,
+ 	disp_uc_plat->source_id = mux;
+ 
+ 	ret = display_read_timing(disp, &timing);
++	if (ret && mux == 1) {
++		/*
++		 * A monitor that sleeps until it gets a signal may not answer
++		 * on DDC. Without a mode there is no signal and no framebuffer
++		 * for the OS, so drive CEA 1920x1080@60 in DVI mode instead.
++		 */
++		printf("%s: no EDID (%d), using 1920x1080@60\n", __func__, ret);
++		memset(&timing, 0, sizeof(timing));
++		timing.pixelclock.typ = 148500000;
++		timing.hactive.typ = 1920;
++		timing.hfront_porch.typ = 88;
++		timing.hsync_len.typ = 44;
++		timing.hback_porch.typ = 148;
++		timing.vactive.typ = 1080;
++		timing.vfront_porch.typ = 4;
++		timing.vsync_len.typ = 5;
++		timing.vback_porch.typ = 36;
++		timing.flags = DISPLAY_FLAGS_HSYNC_HIGH | DISPLAY_FLAGS_VSYNC_HIGH;
++		ret = 0;
++	}
+ 	if (ret) {
+-		debug("%s: Failed to read timings\n", __func__);
++		printf("%s: Failed to read timings (%d)\n", __func__, ret);
+ 		return ret;
+ 	}
+ 
+@@ -206,7 +231,7 @@ static int sunxi_de2_init(struct udevice *dev, ulong fbbase,
+ 
+ 	ret = display_enable(disp, 1 << l2bpp, &timing);
+ 	if (ret) {
+-		debug("%s: Failed to enable display\n", __func__);
++		printf("%s: Failed to enable display (%d)\n", __func__, ret);
+ 		return ret;
+ 	}
+ 
+-- 
+2.47.3
+

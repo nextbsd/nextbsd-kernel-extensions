@@ -1,0 +1,115 @@
+From 01b8c9aabc5703b24db27793bd53d72d4f3a1ebb Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:01:58 +0100
+Subject: [PATCH 4/7] Give every EDID read attempt a clean DDC master
+
+On the Pine A64+ U-Boot never read the EDID of a monitor that the operating system's driver reads on the same wires, so the mode was guessed. A failed attempt reset the DDC master, but the four retries then ran without the clock, address and interrupt setup being written again, and a result left from an earlier transfer could be taken for a new one; whether that is the cause on this board is not proven. Each attempt now starts from a reset, cleared and fully programmed master, as the Linux driver does before a transfer. A missing acknowledge ends an attempt at once instead of after the timeout, and a failed read says on the console whether the sink did not answer or the bus timed out, which is what is needed to tell a silent monitor from a stuck line.
+---
+ drivers/video/dw_hdmi.c | 51 ++++++++++++++++++++++++++++-------------
+ 1 file changed, 35 insertions(+), 16 deletions(-)
+
+diff --git a/drivers/video/dw_hdmi.c b/drivers/video/dw_hdmi.c
+index 1bf65fbd..f402610a 100644
+--- a/drivers/video/dw_hdmi.c
++++ b/drivers/video/dw_hdmi.c
+@@ -796,6 +796,11 @@ static int hdmi_ddc_wait_i2c_done(struct dw_hdmi *hdmi, int msec)
+ 			hdmi_write(hdmi, val, HDMI_IH_I2CM_STAT0);
+ 			return 0;
+ 		}
++		/* No acknowledge or arbitration lost: waiting cannot help */
++		if (val & 0x1) {
++			hdmi_write(hdmi, val, HDMI_IH_I2CM_STAT0);
++			return -EIO;
++		}
+ 
+ 		udelay(100);
+ 	} while (get_timer(start) < msec);
+@@ -803,9 +808,29 @@ static int hdmi_ddc_wait_i2c_done(struct dw_hdmi *hdmi, int msec)
+ 	return 1;
+ }
+ 
+-static void hdmi_ddc_reset(struct dw_hdmi *hdmi)
++/*
++ * The reset also clears what the master was told before, and a result left
++ * over from an earlier transfer would be taken for the next one, so every
++ * attempt starts from this known state.
++ */
++static void hdmi_ddc_setup(struct dw_hdmi *hdmi, int block)
+ {
+ 	hdmi_mod(hdmi, HDMI_I2CM_SOFTRSTZ, HDMI_I2CM_SOFTRSTZ_MASK, 0);
++
++	/* report done, no acknowledge and arbitration lost, as dw_hdmi_init */
++	hdmi_write(hdmi, ~0x04, HDMI_I2CM_INT);
++	hdmi_write(hdmi, ~0x44, HDMI_I2CM_CTLINT);
++	hdmi_write(hdmi, 0x03, HDMI_IH_I2CM_STAT0);
++
++	/* set ddc i2c clk which devided from ddc_clk to 100khz */
++	hdmi_write(hdmi, hdmi->i2c_clk_high, HDMI_I2CM_SS_SCL_HCNT_0_ADDR);
++	hdmi_write(hdmi, hdmi->i2c_clk_low, HDMI_I2CM_SS_SCL_LCNT_0_ADDR);
++	hdmi_mod(hdmi, HDMI_I2CM_DIV, HDMI_I2CM_DIV_FAST_STD_MODE,
++		 HDMI_I2CM_DIV_STD_MODE);
++
++	hdmi_write(hdmi, HDMI_I2CM_SLAVE_DDC_ADDR, HDMI_I2CM_SLAVE);
++	hdmi_write(hdmi, HDMI_I2CM_SEGADDR_DDC, HDMI_I2CM_SEGADDR);
++	hdmi_write(hdmi, block >> 1, HDMI_I2CM_SEGPTR);
+ }
+ 
+ static int hdmi_read_edid(struct dw_hdmi *hdmi, int block, u8 *buff)
+@@ -813,7 +838,7 @@ static int hdmi_read_edid(struct dw_hdmi *hdmi, int block, u8 *buff)
+ 	int shift = (block % 2) * 0x80;
+ 	int edid_read_err = 0;
+ 	u32 trytime = 5;
+-	u32 n;
++	u32 n = 0;
+ 
+ 	if (CONFIG_IS_ENABLED(DM_I2C) && hdmi->ddc_bus) {
+ 		struct udevice *chip;
+@@ -827,18 +852,9 @@ static int hdmi_read_edid(struct dw_hdmi *hdmi, int block, u8 *buff)
+ 		return dm_i2c_read(chip, shift, buff, HDMI_EDID_BLOCK_SIZE);
+ 	}
+ 
+-	/* set ddc i2c clk which devided from ddc_clk to 100khz */
+-	hdmi_write(hdmi, hdmi->i2c_clk_high, HDMI_I2CM_SS_SCL_HCNT_0_ADDR);
+-	hdmi_write(hdmi, hdmi->i2c_clk_low, HDMI_I2CM_SS_SCL_LCNT_0_ADDR);
+-	hdmi_mod(hdmi, HDMI_I2CM_DIV, HDMI_I2CM_DIV_FAST_STD_MODE,
+-		 HDMI_I2CM_DIV_STD_MODE);
+-
+-	hdmi_write(hdmi, HDMI_I2CM_SLAVE_DDC_ADDR, HDMI_I2CM_SLAVE);
+-	hdmi_write(hdmi, HDMI_I2CM_SEGADDR_DDC, HDMI_I2CM_SEGADDR);
+-	hdmi_write(hdmi, block >> 1, HDMI_I2CM_SEGPTR);
+-
+ 	while (trytime--) {
+ 		edid_read_err = 0;
++		hdmi_ddc_setup(hdmi, block);
+ 
+ 		for (n = 0; n < HDMI_EDID_BLOCK_SIZE; n++) {
+ 			hdmi_write(hdmi, shift + n, HDMI_I2CM_ADDRESS);
+@@ -850,11 +866,9 @@ static int hdmi_read_edid(struct dw_hdmi *hdmi, int block, u8 *buff)
+ 				hdmi_write(hdmi, HDMI_I2CM_OP_RD8_EXT,
+ 					   HDMI_I2CM_OPERATION);
+ 
+-			if (hdmi_ddc_wait_i2c_done(hdmi, 10)) {
+-				hdmi_ddc_reset(hdmi);
+-				edid_read_err = 1;
++			edid_read_err = hdmi_ddc_wait_i2c_done(hdmi, 10);
++			if (edid_read_err)
+ 				break;
+-			}
+ 
+ 			buff[n] = hdmi_read(hdmi, HDMI_I2CM_DATAI);
+ 		}
+@@ -863,6 +877,11 @@ static int hdmi_read_edid(struct dw_hdmi *hdmi, int block, u8 *buff)
+ 			break;
+ 	}
+ 
++	/* which of the two it is tells a silent sink from a stuck bus */
++	if (edid_read_err)
++		printf("DDC:   EDID block %d, byte %u: %s\n", block, n,
++		       edid_read_err == -EIO ? "not acknowledged" : "timeout");
++
+ 	return edid_read_err;
+ }
+ 
+-- 
+2.47.3
+

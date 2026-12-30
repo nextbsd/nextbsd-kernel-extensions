@@ -1,0 +1,40 @@
+# NextBSD additions to pine64_plus_defconfig.
+# build-u-boot-sunxi.sh appends this to the defconfig; a later line wins.
+#
+# Boot chain: boot ROM -> SPL (8 KiB into the card) -> TF-A BL31 -> U-Boot ->
+# FAT: boot.scr (sunxi/boot.cmd) -> kernel, started with booti.
+
+# The supply of the HDMI transmitter is a regulator of the AXP803, which the
+# stock defconfig does not drive: without it there is no picture.
+CONFIG_DM_PMIC=y
+CONFIG_PMIC_AXP=y
+CONFIG_REGULATOR_AXP=y
+CONFIG_SYS_I2C_SUN8I_RSB=y
+CONFIG_CMD_PMIC=y
+CONFIG_CMD_REGULATOR=y
+
+# A normal boot shows nothing on the screen before the operating system's
+# splash: no logo, and the screen leaves the console before autoboot.
+#
+# stdout must still name vidconsole at startup, because with the console taken
+# from the environment that is what makes U-Boot probe the display and hand a
+# framebuffer to the kernel. So preboot wipes the few lines printed up to then
+# and takes the screen out with setenv.
+#
+# "usb start" is here so that a USB keyboard can be read at the autoboot check
+# below. With nothing plugged in it takes 4.6 s of a 6.5 s start (1.9 s without
+# it); whether the kernel can take the key instead is nextbsd/nextbsd#1178.
+# CONFIG_VIDEO_LOGO is not set
+CONFIG_PREBOOT="cls; setenv stdout serial; setenv stderr serial; usb start"
+
+# No countdown. A key that is already down at the single check still counts:
+# "v" (ASCII 118) runs menucmd, "u" runs menucmd_u, both from
+# board/sunxi/nextbsd.env (patches 0003 and 0006); any other key stops at the
+# prompt.
+CONFIG_BOOTDELAY=0
+CONFIG_AUTOBOOT_USE_MENUKEY=y
+CONFIG_AUTOBOOT_MENUKEY=118
+CONFIG_ENV_SOURCE_FILE="nextbsd"
+
+CONFIG_LOCALVERSION="-nextbsd1"
+# CONFIG_LOCALVERSION_AUTO is not set

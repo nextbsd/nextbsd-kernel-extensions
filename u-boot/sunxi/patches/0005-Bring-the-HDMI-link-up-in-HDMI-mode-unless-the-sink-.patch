@@ -1,0 +1,161 @@
+From 9445e0a42809c8439a78b117c0851571771cefc9 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 00:01:58 +0100
+Subject: [PATCH 5/7] Bring the HDMI link up in HDMI mode unless the sink is
+ DVI
+
+A monitor whose EDID cannot be read, or has no extension block, was driven with DVI signaling. When the operating system's display driver then takes the running link over without dropping it, for a boot without a black gap, such a monitor stays silent on HDMI audio until the link is dropped once. The link now starts in HDMI mode on this HDMI connector unless the EDID names a DVI interface, which only EDID 1.4 can, or the environment says hdmi_mode=dvi; the console shows the mode chosen. Linux and U-Boot so far use HDMI mode only when the EDID carries the HDMI vendor block, which is right by the specification but leaves no audio on monitors with a minimal EDID. HDMI mode now also sends an AVI InfoFrame that states what is really put out (RGB, full range, the CEA code for 1080p60 or 720p60), because the frame the controller sends otherwise claims nothing and a sink would assume limited range for a CEA mode.
+---
+ drivers/video/dw_hdmi.c             | 37 +++++++++++++++++++++++++
+ drivers/video/sunxi/sunxi_de2.c     |  2 +-
+ drivers/video/sunxi/sunxi_dw_hdmi.c | 42 ++++++++++++++++++++++++++++-
+ 3 files changed, 79 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/video/dw_hdmi.c b/drivers/video/dw_hdmi.c
+index f402610a..cdca09fd 100644
+--- a/drivers/video/dw_hdmi.c
++++ b/drivers/video/dw_hdmi.c
+@@ -455,6 +455,42 @@ static int hdmi_phy_configure(struct dw_hdmi *hdmi, u32 mpixelclock)
+ 	return -1;
+ }
+ 
++/*
++ * A sink in HDMI mode reads the picture format from the AVI InfoFrame; the
++ * controller sends whatever these registers hold, which after reset is a
++ * frame that claims nothing. What is sent here is what U-Boot really puts
++ * out: RGB over the full range, not converted to the limited range that a
++ * sink assumes for a CEA mode when the frame does not say otherwise.
++ */
++static void hdmi_config_avi(struct dw_hdmi *hdmi,
++			    const struct display_timing *edid)
++{
++	u8 vic = 0;
++
++	/* the two CEA modes U-Boot commonly ends up with; others have no code */
++	if (!(edid->flags & DISPLAY_FLAGS_INTERLACED)) {
++		if (edid->hactive.typ == 1920 && edid->vactive.typ == 1080 &&
++		    edid->pixelclock.typ == 148500000)
++			vic = 16;
++		else if (edid->hactive.typ == 1280 &&
++			 edid->vactive.typ == 720 &&
++			 edid->pixelclock.typ == 74250000)
++			vic = 4;
++	}
++
++	hdmi_write(hdmi, HDMI_FC_AVICONF0_PIX_FMT_RGB |
++		   HDMI_FC_AVICONF0_ACTIVE_FMT_INFO_PRESENT |
++		   HDMI_FC_AVICONF0_SCAN_INFO_UNDERSCAN, HDMI_FC_AVICONF0);
++	hdmi_write(hdmi, HDMI_FC_AVICONF1_ACTIVE_ASPECT_RATIO_USE_CODED |
++		   (vic ? HDMI_FC_AVICONF1_CODED_ASPECT_RATIO_16_9 :
++			  HDMI_FC_AVICONF1_CODED_ASPECT_RATIO_NO_DATA),
++		   HDMI_FC_AVICONF1);
++	hdmi_write(hdmi, HDMI_FC_AVICONF2_RGB_QUANT_FULL_RANGE,
++		   HDMI_FC_AVICONF2);
++	hdmi_write(hdmi, 0, HDMI_FC_AVICONF3);
++	hdmi_write(hdmi, vic, HDMI_FC_AVIVID);
++}
++
+ static void hdmi_av_composer(struct dw_hdmi *hdmi,
+ 			     const struct display_timing *edid)
+ {
+@@ -1030,6 +1066,7 @@ int dw_hdmi_enable(struct dw_hdmi *hdmi, const struct display_timing *edid)
+ 	hdmi_enable_video_path(hdmi, edid->hdmi_monitor);
+ 
+ 	if (edid->hdmi_monitor) {
++		hdmi_config_avi(hdmi, edid);
+ 		hdmi_audio_fifo_reset(hdmi);
+ 		hdmi_audio_set_format(hdmi);
+ 		hdmi_audio_set_samplerate(hdmi, edid->pixelclock.typ);
+diff --git a/drivers/video/sunxi/sunxi_de2.c b/drivers/video/sunxi/sunxi_de2.c
+index 4e037707..eb16a8a4 100644
+--- a/drivers/video/sunxi/sunxi_de2.c
++++ b/drivers/video/sunxi/sunxi_de2.c
+@@ -205,7 +205,7 @@ static int sunxi_de2_init(struct udevice *dev, ulong fbbase,
+ 		/*
+ 		 * A monitor that sleeps until it gets a signal may not answer
+ 		 * on DDC. Without a mode there is no signal and no framebuffer
+-		 * for the OS, so drive CEA 1920x1080@60 in DVI mode instead.
++		 * for the OS, so drive CEA 1920x1080@60 instead.
+ 		 */
+ 		printf("%s: no EDID (%d), using 1920x1080@60\n", __func__, ret);
+ 		memset(&timing, 0, sizeof(timing));
+diff --git a/drivers/video/sunxi/sunxi_dw_hdmi.c b/drivers/video/sunxi/sunxi_dw_hdmi.c
+index b9c03ea0..30c4fe5a 100644
+--- a/drivers/video/sunxi/sunxi_dw_hdmi.c
++++ b/drivers/video/sunxi/sunxi_dw_hdmi.c
+@@ -10,6 +10,7 @@
+ #include <dm.h>
+ #include <dw_hdmi.h>
+ #include <edid.h>
++#include <env.h>
+ #include <log.h>
+ #include <reset.h>
+ #include <time.h>
+@@ -25,6 +26,7 @@ struct sunxi_dw_hdmi_priv {
+ 	struct reset_ctl_bulk resets;
+ 	struct clk_bulk clocks;
+ 	struct udevice *hvcc;
++	bool sink_is_dvi;
+ };
+ 
+ struct sunxi_hdmi_phy {
+@@ -283,8 +285,41 @@ static int sunxi_dw_hdmi_phy_cfg(struct dw_hdmi *hdmi, uint mpixelclock)
+ static int sunxi_dw_hdmi_read_edid(struct udevice *dev, u8 *buf, int buf_size)
+ {
+ 	struct sunxi_dw_hdmi_priv *priv = dev_get_priv(dev);
++	struct edid1_info *info = (struct edid1_info *)buf;
++	int ret;
++
++	ret = dw_hdmi_read_edid(&priv->hdmi, buf, buf_size);
+ 
+-	return dw_hdmi_read_edid(&priv->hdmi, buf, buf_size);
++	/*
++	 * Only EDID 1.4 names the interface. Older ones cannot say "DVI", and
++	 * monitors with an HDMI input ship them without the extension block
++	 * that would say "HDMI", so nothing else counts as knowing.
++	 */
++	priv->sink_is_dvi = ret >= (int)sizeof(*info) &&
++		info->version == 1 && info->revision >= 4 &&
++		(info->video_input_definition & 0x80) &&
++		(info->video_input_definition & 0x0f) == 0x01;
++
++	return ret;
++}
++
++/*
++ * The connector is an HDMI one, so the sink is taken for an HDMI sink unless
++ * its EDID says DVI. A sink that got DVI signaling at link-up may stay deaf
++ * to audio when the OS driver later takes the running link over without
++ * dropping it, and a missing or minimal EDID is common here (the DDC read
++ * fails on some monitors). "hdmi_mode=dvi" in the environment is the way out
++ * for a DVI monitor on an adapter that does not cope with HDMI signaling.
++ */
++static bool sunxi_dw_hdmi_sink_is_hdmi(struct sunxi_dw_hdmi_priv *priv,
++				       const struct display_timing *edid)
++{
++	const char *mode = env_get("hdmi_mode");
++
++	if (mode && !strcmp(mode, "dvi"))
++		return false;
++
++	return edid->hdmi_monitor || !priv->sink_is_dvi;
+ }
+ 
+ static bool sunxi_dw_hdmi_mode_valid(struct udevice *dev,
+@@ -300,8 +335,13 @@ static int sunxi_dw_hdmi_enable(struct udevice *dev, int panel_bpp,
+ 	struct sunxi_hdmi_phy * const phy =
+ 		(struct sunxi_hdmi_phy *)(priv->hdmi.ioaddr + HDMI_PHY_OFFS);
+ 	struct display_plat *uc_plat = dev_get_uclass_plat(dev);
++	struct display_timing timing = *edid;
+ 	int ret;
+ 
++	timing.hdmi_monitor = sunxi_dw_hdmi_sink_is_hdmi(priv, edid);
++	printf("HDMI:  link in %s mode\n", timing.hdmi_monitor ? "HDMI" : "DVI");
++	edid = &timing;
++
+ 	ret = dw_hdmi_enable(&priv->hdmi, edid);
+ 	if (ret)
+ 		return ret;
+-- 
+2.47.3
+

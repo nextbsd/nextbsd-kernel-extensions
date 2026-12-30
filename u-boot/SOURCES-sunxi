@@ -1,0 +1,42 @@
+# U-Boot and TF-A for Allwinner arm64 boards: exact sources.
+# sh fragment, read by build-u-boot-sunxi.sh. The build refuses a checkout
+# whose commit is not the one named here.
+#
+# U-Boot: the same release as the Raspberry Pi build (SOURCES).
+UBOOT_GIT=https://source.denx.de/u-boot/u-boot.git
+UBOOT_TAG=v2026.10
+UBOOT_COMMIT=5508406582f6f7120dce0c4b3059819a41788db2
+# TF-A: BL31 is what U-Boot's SPL starts first; it stays resident and gives
+# the kernel PSCI (CPU start, reset, power off).
+TFA_GIT=https://github.com/TrustedFirmware-A/trusted-firmware-a.git
+TFA_TAG=lts-v2.14.11
+TFA_COMMIT=3fab51769aa5e05b3cc9e1d2631f393232ac7507
+
+# Where RAM starts, per TF-A platform: U-Boot does not record it in .config,
+# and the trial image needs it (sunxi/mk-trial-image.py).
+RAM_BASE_sun50i_a64=0x40000000
+
+# Patches, applied in this order with `git apply` (no fuzz). Each line:
+#   <file in sunxi/patches/>  <sha256 of that file>  <strip level>
+#
+# All are NextBSD's own, `git format-patch` on UBOOT_COMMIT. None is upstream
+# as of U-Boot next at 1f8da958 (2026-12-29, v2027.01-rc5).
+# 0001: a picture (1920x1080@60) when the monitor gives no EDID.
+# 0002, 0003, 0006: a key held at power-on selects a command: "v" a verbose
+#   boot, "u" a boot from a USB stick (board/sunxi/nextbsd.env).
+# 0004: every EDID read attempt starts from a reset DDC master and names the
+#   failing byte.
+# 0005: the HDMI link starts in HDMI mode with an AVI InfoFrame unless the
+#   monitor's EDID says DVI.
+# 0007: a key already held when the USB keyboard is set up is seen.
+# 0008: no hang with console muxing and CONFIG_SYS_CONSOLE_IS_IN_ENV off.
+UBOOT_PATCHES="
+0001-Show-a-picture-on-monitors-that-give-no-EDID.patch bae5cfc90be2f8fee41b60968e3995aad41b9c758f17e803a97b488293aabfe0 1
+0002-Let-a-held-key-select-the-autoboot-menu-command.patch 6a9935401930cad761d9c5a483d87ff22de3740e5292ddc67ac4d92f9e996682 1
+0003-Boot-verbosely-when-v-is-held-at-power-on.patch 78b3f233fcf565798b369c32870447694487923af0745e9dbac127910821f491 1
+0004-Give-every-EDID-read-attempt-a-clean-DDC-master.patch dc7e012c658719801bdb5a611309e5d492f9db5da64405824c4824df6e248350 1
+0005-Bring-the-HDMI-link-up-in-HDMI-mode-unless-the-sink-.patch eca6a63fb935cfedcfaf38e80ce062932d320f9ebb1ef5a84df8c54336e8335c 1
+0006-Boot-from-a-USB-stick-when-u-is-held-at-power-on.patch 876dfca697e4a3f448110c980bb6d2035b1687fd2b8aafa38cf75e7aa0d84284 1
+0007-See-a-key-that-is-held-down-when-the-USB-keyboard-st.patch 4676f51be3efa81f29ac882a12549d08a18bbb3ef37f4a34f0f3a041a59885f5 1
+0008-Boot-with-console-muxing-and-fixed-console-devices.patch 419f7630225ba7e44471138a6dc560c679274f7f3c050b6a20a4858c456a3f69 1
+"
