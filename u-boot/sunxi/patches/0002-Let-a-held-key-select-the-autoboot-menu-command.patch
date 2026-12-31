@@ -1,0 +1,34 @@
+From 4561420973ddc4bbc5a710acac5932b1db684a43 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:49:59 +0100
+Subject: [PATCH 2/7] Let a held key select the autoboot menu command
+
+With CONFIG_AUTOBOOT_USE_MENUKEY the menu key was only recognized during the countdown, so a key that was already pending when the countdown started, which is the normal case for a key held down since power-on and the only case with a boot delay of 0, just stopped at the prompt. Such a key now runs menucmd as documented, because abortboot_single_key records the key it consumes in its first check as well.
+---
+ common/autoboot.c | 10 +++++++++-
+ 1 file changed, 9 insertions(+), 1 deletion(-)
+
+diff --git a/common/autoboot.c b/common/autoboot.c
+index 4b80ddb5..564849e1 100644
+--- a/common/autoboot.c
++++ b/common/autoboot.c
+@@ -384,7 +384,15 @@ static int abortboot_single_key(int bootdelay)
+ 	 * Check if key already pressed
+ 	 */
+ 	if (tstc()) {	/* we got a key press	*/
+-		getchar();	/* consume input	*/
++		int key;
++
++		key = getchar();/* consume input	*/
++		/*
++		 * A key held down since power-on is already pending here; with
++		 * a boot delay of 0 this is the only place it can be seen.
++		 */
++		if (IS_ENABLED(CONFIG_AUTOBOOT_USE_MENUKEY))
++			menukey = key;
+ 		print_boot_delay(0);
+ 		abort = 1;	/* don't auto boot	*/
+ 	}
+-- 
+2.47.3
+

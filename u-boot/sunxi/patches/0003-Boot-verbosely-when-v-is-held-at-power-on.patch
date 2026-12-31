@@ -1,0 +1,38 @@
+From 83cbc65cbc481b8af4c3f7bffdfe4a9cd0310392 Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Tue, 29 Dec 2026 23:49:59 +0100
+Subject: [PATCH 3/7] Boot verbosely when v is held at power-on
+
+A quiet boot that shows nothing on the screen before the operating system's splash needs a way to get the text back for one boot when something goes wrong. Holding v now gives U-Boot's text on the screen and a verbose kernel boot, without saving anything: the menucmd variable, selected by CONFIG_ENV_SOURCE_FILE="nextbsd" together with CONFIG_AUTOBOOT_MENUKEY=118, adds vidconsole to stdout and stderr, sets nextbsd_verbose for boot.scr and continues with the normal boot command.
+---
+ board/sunxi/nextbsd.env | 18 ++++++++++++++++++
+ 1 file changed, 18 insertions(+)
+ create mode 100644 board/sunxi/nextbsd.env
+
+diff --git a/board/sunxi/nextbsd.env b/board/sunxi/nextbsd.env
+new file mode 100644
+index 00000000..51624dd8
+--- /dev/null
++++ b/board/sunxi/nextbsd.env
+@@ -0,0 +1,18 @@
++/*
++ * Copyright (c) 2026 Simon Peter
++ *
++ * SPDX-License-Identifier: BSD-2-Clause OR GPL-2.0-or-later
++ */
++
++/*
++ * Run when "v" stops autoboot (CONFIG_AUTOBOOT_MENUKEY). The screen is not a
++ * console by default so that a normal boot shows nothing before the operating
++ * system's splash; a verbose boot adds it back and tells boot.scr to ask the
++ * kernel for a verbose boot as well. Nothing is saved, so it lasts one boot.
++ */
++menucmd=
++	setenv stdout serial,vidconsole;
++	setenv stderr serial,vidconsole;
++	setenv nextbsd_verbose 1;
++	echo Verbose boot;
++	boot
+-- 
+2.47.3
+

@@ -1,0 +1,55 @@
+From b98d1d8e5d24ff423f22495716918b95511b73dc Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:38:50 +0100
+Subject: [PATCH 6/7] Boot from a USB stick when u is held at power-on
+
+USB is no longer started on a normal boot, which saves 4.6 seconds on the Pine A64+, but that also meant a USB stick was only tried when the SD card had nothing bootable. Holding u on the serial console now asks for USB for that one boot: autoboot runs menucmd_<key> from the environment for a key other than the configured menu key, and menucmd_u sets nextbsd_usb for boot.scr and continues with the normal boot command. Keys without such a variable stop at the prompt as before.
+---
+ board/sunxi/nextbsd.env | 11 +++++++++++
+ common/autoboot.c       | 12 ++++++++++++
+ 2 files changed, 23 insertions(+)
+
+diff --git a/board/sunxi/nextbsd.env b/board/sunxi/nextbsd.env
+index 51624dd8..d837ebeb 100644
+--- a/board/sunxi/nextbsd.env
++++ b/board/sunxi/nextbsd.env
+@@ -16,3 +16,14 @@ menucmd=
+ 	setenv nextbsd_verbose 1;
+ 	echo Verbose boot;
+ 	boot
++
++/*
++ * Run when "u" stops autoboot. The SD card comes first in the boot order, so
++ * booting from a USB stick while the card is bootable has to be asked for.
++ * boot.scr on the card acts on the variable and falls back to the card when
++ * the stick has nothing to boot.
++ */
++menucmd_u=
++	setenv nextbsd_usb 1;
++	echo USB boot;
++	boot
+diff --git a/common/autoboot.c b/common/autoboot.c
+index 564849e1..30bb13e8 100644
+--- a/common/autoboot.c
++++ b/common/autoboot.c
+@@ -523,5 +523,17 @@ void autoboot_command(const char *s)
+ 		s = env_get("menucmd");
+ 		if (s)
+ 			run_command_list(s, -1, 0);
++	} else if (IS_ENABLED(CONFIG_AUTOBOOT_USE_MENUKEY) && menukey) {
++		/*
++		 * One key is not enough when a board wants more than one
++		 * boot choice: any other key that stopped autoboot runs
++		 * "menucmd_<key>" if the environment has it.
++		 */
++		char name[] = "menucmd_?";
++
++		name[sizeof(name) - 2] = menukey;
++		s = env_get(name);
++		if (s)
++			run_command_list(s, -1, 0);
+ 	}
+ }
+-- 
+2.47.3
+

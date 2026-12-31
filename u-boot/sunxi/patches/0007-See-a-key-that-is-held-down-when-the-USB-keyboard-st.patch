@@ -1,0 +1,36 @@
+From 240a8ac5fa26dc902cbce240efbcb29f3047d63b Mon Sep 17 00:00:00 2001
+From: probonopd <probonopd@users.noreply.github.com>
+Date: Wed, 30 Dec 2026 03:47:42 +0100
+Subject: [PATCH 7/7] See a key that is held down when the USB keyboard starts
+
+A USB keyboard is set to report changes only, so a key held since power-on, the natural way to ask for a verbose boot, was seen only if the keyboard happened to send its state unasked; with a boot delay of 0 there is a single look at the keyboard, and the key could be missed. The key is now seen on every keyboard that answers the standard state request: the driver asks for the current report once while setting the keyboard up, before the interrupt queue takes the buffer, and feeds it through the normal key handling.
+---
+ common/usb_kbd.c | 12 ++++++++++++
+ 1 file changed, 12 insertions(+)
+
+diff --git a/common/usb_kbd.c b/common/usb_kbd.c
+index 36107a3b..da6d7abd 100644
+--- a/common/usb_kbd.c
++++ b/common/usb_kbd.c
+@@ -573,6 +573,18 @@ static int usb_kbd_probe_dev(struct usb_device *dev, unsigned int ifnum)
+ 		debug("USB KBD: quirk: skip testing device state\n");
+ 		return 1;
+ 	}
++#ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
++	/*
++	 * With an idle interval of 0 the keyboard reports changes only, so a
++	 * key that is already held down, as when choosing a boot option at
++	 * power-on, would never be seen. Ask for the current state once,
++	 * before the interrupt queue owns the buffer.
++	 */
++	memset(data->new, 0, USB_KBD_BOOT_REPORT_SIZE);
++	if (usb_get_report(dev, iface->desc.bInterfaceNumber, 1, 0, data->new,
++			   USB_KBD_BOOT_REPORT_SIZE) == USB_KBD_BOOT_REPORT_SIZE)
++		usb_kbd_irq_worker(dev);
++#endif
+ 	debug("USB KBD: enable interrupt pipe...\n");
+ #ifdef CONFIG_SYS_USB_EVENT_POLL_VIA_INT_QUEUE
+ 	data->intq = create_int_queue(dev, data->intpipe, 1,
+-- 
+2.47.3
+
